@@ -86,3 +86,107 @@
 - Test what the 16,128 no-condition "Encounter for problem" visits are for, using REASONDESCRIPTION.
 - Re-run Q9 per year of record to remove the exposure-time effect.
 - Rewrite Q2 and Q9 as CASE + GROUP BY instead of scalar subquery columns.
+
+## Mon 23 Nov · Week 2
+
+**Done**
+- PostgreSQL Exercises "Aggregates": all non-window questions (window ones left for week 3).
+- Drill 1: patients who have never had an emergency encounter, with NOT EXISTS. Saved at the top of `sql/week2.sql`.
+
+**Findings**
+- 358 of 1,159 patients (30.9%) have never had an emergency encounter. Matched the prediction from distinct-patient counts (all patients minus those with an emergency encounter).
+
+**Learned**
+- NOT EXISTS takes a whole subquery, with nothing on its left (unlike NOT IN). Three parts: the outer table (what's being listed), the correlation inside, and the condition. In practice it's always correlated.
+- The outer table sets the grain: patients, not encounters, so no DISTINCT is needed. DISTINCT inside EXISTS does nothing, because EXISTS stops at the first match.
+- Date ranges: `>=` start and `<` next period's start. Timestamps carry a time, so `<= '2012-09-30'` and BETWEEN miss most of the last day.
+- `EXTRACT(MONTH FROM col)` (also `date_part`, and `month()` in DuckDB). Month numbers merge across years unless filtered to one year or grouped by year too.
+- Logical order: FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY. That's why PostgreSQL's HAVING can't use a SELECT alias (DuckDB can). Long or reused expressions go in a CTE.
+- Conditional aggregation: CASE ... END sits inside SUM. `SUM(slots * CASE ... END)` is valid.
+- Subtotals and grand totals: UNION ALL of one query per level with NULL placeholders, or GROUP BY ROLLUP (new).
+- Grouping by a primary key lets PostgreSQL select that table's other columns. Listing them is the portable form. Include the key when grouping by a name.
+- Read the error message before deciding an operation isn't allowed.
+
+**Open**
+- Practice: NOT EXISTS shape needed showing (drill 2 next). Low-use recall: HAVING, EXTRACT syntax, half-open date ranges by default.
+- Practice: when reusing a query, reread GROUP BY and WHERE first.
+- Q?: ROLLUP for the Q2/Q9 rewrite (adds an all-patients row).
+- Payback month count was hardcoded (3). Compare the MIN/MAX span with a count of distinct months in the Date work.
+
+## Wed 25 Nov
+
+**Done**
+- Week 2 questions Q1–Q8 written in `sql/week2.sql` (question text, tables and tentative techniques).
+- PostgreSQL Exercises "Date": all 10 questions.
+
+**Decisions**
+- Question set: encounters per person-year (re-rank), Q9 cost per person-year, age bands, medians against means, county patterns within age bands, AIHW mapping, acute-care rates per person-year, encounter duration by class.
+- DEATHDATE check on acute disorders with no STOP moved to the week 3 DQ pack.
+- Start of record: patients has only BIRTHDATE and DEATHDATE (no registration date). Q1 checks how close MIN(encounters.START) is to BIRTHDATE before choosing.
+- Medians belong to Q4 only. Q8 is duration by class; Q7 covers whether target patients have more acute encounters.
+
+**Learned**
+- Timestamp literals: `TIMESTAMP '2012-08-31 01:00:00'`, `'...'::timestamp` or `CAST(... AS TIMESTAMP)`.
+- `generate_series(start, stop, step)` creates rows, stop included. It can sit in FROM as a table: `FROM generate_series(...) AS m(month_start)`. Use it as a calendar to LEFT JOIN data onto, so empty periods show as zero.
+- A number times an interval is an interval: `slots * INTERVAL '30 minutes'`.
+- Days in a month, or days left: next period's start minus this period's start, with DATE_TRUNC to round down. No need to know month lengths.
+- EXTRACT on an interval reads one field (DAY drops the hours). For total length, use EPOCH seconds. Timestamp minus timestamp gives days and time, never months; AGE gives calendar years and months.
+- PostgreSQL allows a SELECT alias in GROUP BY (not in HAVING). Subqueries in FROM need an alias in most databases.
+- PostgreSQL can't divide an interval by an interval. Go through EPOCH seconds.
+
+**Open**
+- Practice: DATE_TRUNC (name needed showing); days-remaining approach needed a nudge (end point minus start point).
+- Check DuckDB's `age()` and `date_diff()` behaviour on Saturday (Q3, Q8).
+- Q?: carry the AIHW mapping from Q6 into the other questions (after week 2).
+
+## Fri 27 Nov
+
+**Done**
+- CTE rewrite test: `week1.sql` Q9, Q6 and Q8 (gender) rewritten with CTEs. Results match week 1 exactly.
+- COUNT(DEATHDATE) prediction: `COUNT(*)` = 1,159; `COUNT(DEATHDATE)` = the deceased only, because COUNT(column) skips NULLs. Result 159, matching 1,159 − 1,000 living.
+- Drill 2: never had an emergency encounter, with LEFT JOIN + IS NULL. 358, matches drill 1.
+- Drill 3: patients with at least one emergency encounter, by gender, out of the gender total. M 372 of 578, F 429 of 581 (801 + 358 = 1,159).
+
+**Learned**
+- One-row CTEs sit side by side with CROSS JOIN (1 × 1 × 1 = 1 row), replacing scalar subqueries in the final SELECT.
+- One overall value (a fixed denominator): a scalar subquery against a one-row CTE is fine and readable. A value per group: join on the group key.
+- In an aggregate query every selected column must be aggregated or grouped. A cross-joined value needs GROUP BY or MAX.
+- A correlated NOT EXISTS can be lifted out of SUM(CASE ...) into a named CTE, then joined per group.
+- Anti-join: filter the right-hand table in ON or inside the joined block. A filter like `ENCOUNTERCLASS = 'emergency'` in the outer WHERE returns 0 rows. `IS NULL` is the exception: it keeps only unmatched rows.
+- EXISTS filters without fan-out: each patient is counted once, however many matches.
+- `chronic_recurring_list` is already one row per patient (UNION removes duplicates), so COUNT(*) is enough.
+- Three near-identical CTEs reading the same table read it three times. One GROUP BY on a CASE label reads it once (week 2 Q2).
+- NULLs: COUNT(col), SUM and AVG skip them; `= NULL` is never true; NOT IN returns nothing if the list holds a NULL; LEFT JOIN creates them; arithmetic with NULL gives NULL; COALESCE substitutes a value.
+- Conditional counts: SUM(CASE ...) runs everywhere; `COUNT(*) FILTER (WHERE ...)` in PostgreSQL and DuckDB; Snowflake has `COUNT_IF` (check in week 4).
+
+**Open**
+- Practice: SUM(CASE ...) not yet comfortable. Rewrite drill 3 with `SUM(CASE WHEN EXISTS ...)` and compare with FILTER.
+- Q1: years of record needs `COALESCE(DEATHDATE, reference date)`.
+- Q?: emergency rate by gender: is the gap meaningful?
+
+## Sun 29 Nov
+
+**Done**
+- `ANALYSIS_PLAN.md` written: fixed cohorts at an index date (8 Nov 2023), 3-year lookback and window, person-time, AIHW-mapped preventable cohort, cost per PY = frequency × price, small-cell rule.
+- Plan checks: start of record against BIRTHDATE, payer_transitions coverage, encounters by class in the window.
+- `week2.sql` restructured around the plan (Q1a–Q4c).
+- Q1a: vaccine-preventable and acute groups mapped to codes, with a judgement log. Chronic pending.
+
+**Findings**
+- 271 distinct condition codes (CODE and DESCRIPTION 1:1).
+- 14,842 encounters in the window; inpatient 129, SNF 41, hospice 18.
+- AIHW ENT codes exclude sinusitis, which removes about 1,070 patient-rows from the keyword hits (viral sinusitis alone 718 patients).
+
+**Learned**
+- Lookbacks: fixed-duration vs all-available history; fixed is preferred when groups differ in how much history they have.
+- Person-time: from the later of the index date and first record, to the earlier of death and the end of the window.
+- Rates from fewer than 20 events are unstable (relative standard error = 1/√n).
+- Map by CODE, not by keyword: keywords find candidates, codes define the mapping.
+- COUNT(DISTINCT PATIENT) for prevalence, COUNT(*) for volume.
+
+**Open**
+- Practice: substring false positives (cholecystitis contains cystitis); plurals in keyword searches (tooth vs teeth).
+- Q1a chronic group, checked against AIHW codes.
+- Verify the dental and convulsion codes against the current PI 18 specification.
+- Q?: records per patient by condition (recurrence intensity).
+- Q?: overlap of dental filling findings with caries disorders.

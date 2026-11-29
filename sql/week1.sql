@@ -581,7 +581,7 @@ SELECT e.ENCOUNTERCLASS,
        ROUND(SUM(e.BASE_ENCOUNTER_COST) / COUNT(e.*),2) AS class_base_per_enc, 
        ROUND(SUM(e.TOTAL_CLAIM_COST) / COUNT(e.*),2) AS class_claim_per_enc
 FROM 'encounters.csv' AS e
-LEFT JOIN 'conditions.csv' AS c ON e.Id = c.ENCOUNTER
+LEFT JOIN 'conditions.csv' as c ON e.Id = c.ENCOUNTER
 WHERE c.ENCOUNTER IS NULL
 GROUP BY e.ENCOUNTERCLASS
 ORDER BY class_claim_per_enc DESC;
