@@ -263,16 +263,18 @@ ORDER BY n_encounters DESC;
 --        estimate, so the gap is expected. CODE and DESCRIPTION are 1:1 (profiling).
 -- Method: keyword search to find candidates, then each hit checked against the AIHW wording and ICD-10-AM
 --         code groups. Final map lists kept codes only. Situations and findings are excluded (not conditions).
--- Status: vaccine-preventable and acute done (29 Nov). Chronic pending.
+-- Status: all three groups done (2 Dec 2026). Final map: 31 codes (vaccine-preventable 1, acute 14, chronic 16).
 --
 -- Sources:
 --   Conditions and categories: AIHW, Potentially preventable hospitalisations 2020-22,
 --     https://aihw.gov.au/reports/primary-health-care/potentially-preventable-hospitalisations-2020-22/contents/what-are-potentially-preventable-hospitalisations
---   ENT codes J02, J03, J06, J31.2, H66 (NHA PI 18, 2021), as used in O'Neill, Begg and Spelten (2023), BMC Public Health,
---     https://bmcpublichealth.biomedcentral.com/articles/10.1186/s12889-023-16448-3
---   Dental codes K02-K06, K08, K09.8, K09.9, K12, K13; convulsions and epilepsy G40, G41, O15, R56
---     (earlier PPH specification, METeOR): https://meteor.aihw.gov.au/content/443687/download/pdf
---   Note: verify against the current specification (PI 18, METeOR 725793) before final use.
+--   All codes (vaccine-preventable, acute, chronic): NHA PI 18, 2024 (ICD-10-AM 12th ed.), METeOR 800169,
+--     https://meteor.aihw.gov.au/content/800169  ("~" = all codes under that heading)
+--   Dental K02-K06, K08, K09.8, K09.9, K12, K13, K14.0; convulsions and epilepsy G40, G41, R56; eclampsia O15
+--     (checked 2 Dec 2026; the earlier spec grouped O15 with convulsions and had no K14.0).
+--   Assumption: principal-diagnosis and procedure rules in the spec are not applied (Synthea has no principal
+--     diagnosis; procedure rules filter hospital episodes, not patients). Age rules are applied in Q1c
+--     (asthma 4+ at the index date). Mapping is by condition code only.
 --
 -- Judgement calls (patients = distinct patients, all time):
 --   EXCLUDED sinusitis: 444814009 viral (718), 40055000 chronic (229), 36971009 unspecified (65),
@@ -287,11 +289,25 @@ ORDER BY n_encounters DESC;
 --   EXCLUDED 398254007 Pre-eclampsia (16): AIHW wording and codes are eclampsia (O15), not pre-eclampsia (O14).
 --   EXCLUDED 1290882004 History of seizure (situation) (50) and 267102003 Sore throat (finding) (10): not conditions.
 --   EXCLUDED 65275009 Acute cholecystitis (2): keyword false positive ("cholecystitis" contains "cystitis").
+--   EXCLUDED 307426000 Acute infective cystitis (121): N30.0; the AIHW UTI codes (N10, N11, N12, N13.6, N15.1,
+--     N15.9, N28.9, N39.0, N39.9) don't include cystitis. Pyelonephritis (N12) and UTI (N39.0) kept.
 --   EXCLUDED 128302006 Chronic hepatitis C (2): no vaccine; not on the list.
 --   EXCLUDED 840539006 COVID-19 (84) and 10509002 Acute bronchitis (446): not on the AIHW list.
---   INCLUDED 233604007 Pneumonia (24) as acute "pneumonia (not vaccine-preventable)": no organism recorded.
---     Either AIHW pneumonia group puts it in the preventable cohort; only the category label depends on this.
---   INCLUDED 61977001 Chronic type B viral hepatitis (1): AIHW codes may cover acute hepatitis B only. Immaterial.
+--   EXCLUDED 233604007 Pneumonia (24): unspecified organism (J18.9). AIHW lists organism-specific codes only
+--     (vaccine-preventable J10, J11, J13, J14; acute J15.3, J15.4, J15.7, J16.0).
+--   INCLUDED 61977001 Chronic type B viral hepatitis (1): B18.1 (chronic viral hepatitis B) is listed.
+--   EXCLUDED 271737000 Anemia (412): not specified as iron deficiency (AIHW D50.1, D50.8, D50.9 only).
+--   EXCLUDED 714628002 Prediabetes (427): finding; codes to R73, not E10-E14.
+--   EXCLUDED 86406008 HIV infection (4), 62479008 AIDS (1): keyword false positive ("immunodeficiency").
+--   EXCLUDED 414545008 Ischemic heart disease (186): I25, not in the angina codes (I20, I24.0, I24.8, I24.9).
+--   EXCLUDED Myocardial infarction codes (I21): not listed.
+--   EXCLUDED CKD stages 1-4, ESRD, hyperglycaemia, metabolic syndrome: cause not recorded; not E10-E14.
+--   INCLUDED 4557003 Preinfarction syndrome (1): unstable angina (I20.0); missed by keyword (synonym).
+--   INCLUDED 233678006 Childhood asthma (30): J45; AIHW age rule (4+) applied at the index date in Q1c.
+--   INCLUDED 79619009 Mitral valve stenosis (2): I05.0; I05 covers I05.0 and I05.2-I05.9 whether or not
+--     specified as rheumatic (ICD-10 5th ed., https://classbrowser.nhs.uk/ICD-10-5TH-Edition/vol1/block-i05-i09.htm).
+--   EXCLUDED 48724000 Mitral valve regurgitation (3): I05.1 needs "rheumatic" stated, so I34.0; aortic and pulmonic
+--     valve codes non-rheumatic (I35, I37).
 
 -- Step 1: distinct conditions with prevalence (n_patients) and volume (n_records)
 SELECT CODE, DESCRIPTION, COUNT(DISTINCT PATIENT) AS n_patients, COUNT(PATIENT) AS n_records
@@ -325,7 +341,7 @@ SELECT CODE,
 FROM code_desc_patient_cnts
 ORDER BY aihw_condition DESC;
 
--- Step 2b: keyword discovery, acute (sinusitis kept here to surface it; excluded after review)
+-- Step 2b: keyword discovery, acute (sinusitis, cystitis and pneumonia kept here to surface them; excluded after review)
 WITH code_desc_patient_cnts AS (
       SELECT CODE, DESCRIPTION, COUNT(DISTINCT PATIENT) AS n_patients, COUNT(PATIENT) AS n_records
       FROM 'conditions.csv'
@@ -336,8 +352,8 @@ SELECT CODE,
        DESCRIPTION,
        CASE WHEN description ILIKE '%cellulitis%' THEN 'cellulitis'
             WHEN description ILIKE '%epilep%' OR description ILIKE '%seizure%' OR description ILIKE '%convuls%' THEN 'convulsions and epilepsy'
-            WHEN description ILIKE '%dental%' OR description ILIKE '%caries%' OR description ILIKE '%gingiv%' OR description ILIKE '%periodont%' OR description ILIKE '%tooth%' THEN 'dental conditions'
-            WHEN description ILIKE '%otitis%' OR description ILIKE '%sinusitis%' OR description ILIKE '%pharyngitis%' OR description ILIKE '%tonsillitis%' THEN 'ear, nose and throat infections'
+            WHEN description ILIKE '%dental%' OR description ILIKE '%caries%' OR description ILIKE '%gingiv%' OR description ILIKE '%periodont%' OR description ILIKE '%tooth%' OR description ILIKE '%teeth%' THEN 'dental conditions'
+            WHEN description ILIKE '%otitis%' OR description ILIKE '%sinusitis%' OR description ILIKE '%pharyngitis%' OR description ILIKE '%tonsillitis%' OR description ILIKE '%strep%' THEN 'ear, nose and throat infections'
             WHEN description ILIKE '%eclampsia%' THEN 'eclampsia'
             WHEN description ILIKE '%gangrene%' THEN 'gangrene'
             WHEN description ILIKE '%pelvic inflammatory%' THEN 'pelvic inflammatory disease'
@@ -350,12 +366,72 @@ SELECT CODE,
 FROM code_desc_patient_cnts
 ORDER BY aihw_condition DESC;
 
--- Step 2c: keyword discovery, chronic (to do)
+-- Step 2c: keyword discovery, chronic
+WITH code_desc_patient_cnts AS (
+      SELECT CODE, DESCRIPTION, COUNT(DISTINCT PATIENT) AS n_patients, COUNT(PATIENT) AS n_records
+      FROM 'conditions.csv'
+      GROUP BY CODE, DESCRIPTION
+)
 
--- Step 3: final code-based map (to build once chronic is reviewed)
+SELECT CODE,
+       DESCRIPTION,
+       CASE WHEN description ILIKE '%angina%' THEN 'angina'
+            WHEN description ILIKE '%asthma%' THEN 'asthma'
+            WHEN description ILIKE '%bronchiectasis%' THEN 'bronchiectasis'
+            WHEN description ILIKE '%chronic obstructive%' OR description ILIKE '%emphysema%' OR description ILIKE '%chronic bronchitis%' THEN 'chronic obstructive pulmonary disease (COPD)'
+            WHEN description ILIKE '%heart failure%' THEN 'heart failure'
+            WHEN description ILIKE '%diabet%' THEN 'diabetes complications'
+            WHEN description ILIKE '%hypertens%' THEN 'hypertension'
+            WHEN description ILIKE '%anemia%' THEN 'iron deficiency anaemia'
+            WHEN description ILIKE '%rheumatic%' THEN 'rheumatic heart diseases'
+            WHEN description ILIKE '%deficiency%' OR description ILIKE '%malnutrition%' THEN 'nutritional deficiencies'
+        END AS aihw_condition,
+        n_patients,
+        n_records
+FROM code_desc_patient_cnts
+ORDER BY aihw_condition DESC;
+
+-- Step 3: final code-based map
+-- Check: expected 31 codes (vaccine-preventable 1, acute 14, chronic 16); no row with a condition but no category.
+-- Actual: Counts match the expected codes and category breakdown (vaccine-preventable 1, acute 14, chronic 16)
+WITH code_desc_aihw_cond AS (
+SELECT DISTINCT CODE,
+       DESCRIPTION,
+       CASE WHEN CODE = 61977001 THEN 'hepatitis B'
+            WHEN CODE IN (128613002,84757009) THEN 'convulsions and epilepsy'
+            WHEN CODE IN (66383009,18718003,109570002,427898007,37320007) THEN 'dental conditions'
+            WHEN CODE IN (195662009,43878008,65363002) THEN 'ear, nose and throat infections'
+            WHEN CODE = 198992004 THEN 'eclampsia'
+            WHEN CODE IN (197927001,45816000,68566005) THEN 'urinary tract infections (including kidney infections)'
+            WHEN CODE = 4557003 THEN 'angina'
+            WHEN CODE IN (195967001,233678006) THEN 'asthma'
+            WHEN CODE IN (87433001,185086009) THEN 'chronic obstructive pulmonary disease (COPD)'
+            WHEN CODE IN (88805009,84114007) THEN 'congestive cardiac failure'
+            WHEN CODE IN (44054006,127013003,90781000119102,157141000119108,1551000119108,368581000119106,60951000119105) THEN 'diabetes complications'
+            WHEN CODE = 59621000 THEN 'hypertension'
+            WHEN CODE = 79619009 THEN 'rheumatic heart diseases'
+        END AS aihw_condition
+FROM 'conditions.csv'
+  ),
+aihw_pph_snomed_map AS (
+SELECT CODE,
+       DESCRIPTION,
+       aihw_condition,
+       CASE WHEN aihw_condition = 'hepatitis B' THEN 'vaccine-preventable'
+            WHEN aihw_condition IN ('convulsions and epilepsy', 'dental conditions', 'ear, nose and throat infections',
+                                    'eclampsia', 'urinary tract infections (including kidney infections)') THEN 'acute'
+            WHEN aihw_condition IN ('angina', 'asthma', 'chronic obstructive pulmonary disease (COPD)', 'congestive cardiac failure',
+                                    'diabetes complications', 'hypertension', 'rheumatic heart diseases') THEN 'chronic'
+        END AS aihw_pph_category
+FROM code_desc_aihw_cond
+WHERE aihw_condition IS NOT NULL
+)
+
+SELECT *
+FROM aihw_pph_snomed_map
+ORDER BY aihw_pph_category, aihw_condition;
 
 -- AIHW potentially preventable conditions (22 conditions, 3 categories)
--- Source: AIHW, Potentially preventable hospitalisations 2020-22
 -- Search terms in [ ]; mark each: MAPPED (codes) / NO MATCH / EXCLUDED (reason)
 
 -- Vaccine-preventable
@@ -384,23 +460,27 @@ ORDER BY aihw_condition DESC;
 --   [NO MATCH] gangrene                           [gangrene]
 --   [NO MATCH] pelvic inflammatory disease        [pelvic inflammatory]
 --   [NO MATCH] perforated/bleeding ulcer          [ulcer]
---   [MAPPED (233604007)] pneumonia                [pneumonia]
---    (not vaccine-preventable)
---   [MAPPED (307426000, 197927001, 45816000,      [urinary tract, cystitis, pyelonephritis]
---    68566005)] urinary tract infections
+--   [EXCLUDED (233604007, J18.9 unspecified)]     [pneumonia]
+--    pneumonia (not vaccine-preventable)
+--   [MAPPED (197927001, 45816000, 68566005)]      [urinary tract, cystitis, pyelonephritis; acute cystitis excluded]
+--    urinary tract infections
 --    (including kidney infections)
 
 -- Chronic
---   [ ] angina                             [angina]
---   [ ] asthma                             [asthma]
---   [ ] bronchiectasis                     [bronchiectasis]
---   [ ] chronic obstructive pulmonary disease (COPD) [chronic obstructive, emphysema, chronic bronchitis]
---   [ ] congestive cardiac failure         [heart failure]
---   [ ] diabetes complications             [diabet]
---   [ ] hypertension                       [hypertens]
---   [ ] iron deficiency anaemia            [anemia]
---   [ ] nutritional deficiencies           [deficiency, malnutrition]
---   [ ] rheumatic heart diseases           [rheumatic]
+--   [MAPPED (4557003)] angina                     [angina; synonym found by review: preinfarction syndrome]
+--   [MAPPED (195967001, 233678006)] asthma        [asthma; age rule 4+ in Q1c]
+--   [NO MATCH] bronchiectasis                     [bronchiectasis]
+--   [MAPPED (87433001, 185086009)]                [chronic obstructive, emphysema, chronic bronchitis]
+--    chronic obstructive pulmonary disease (COPD)
+--   [MAPPED (88805009, 84114007)] congestive      [heart failure]
+--    cardiac failure
+--   [MAPPED (44054006, 127013003, 90781000119102, [diabet]
+--    157141000119108, 1551000119108, 368581000119106,
+--    60951000119105)] diabetes complications
+--   [MAPPED (59621000)] hypertension              [hypertens]
+--   [NO MATCH] iron deficiency anaemia            [anemia; generic anaemia excluded]
+--   [NO MATCH] nutritional deficiencies           [deficiency, malnutrition; HIV/AIDS false positives]
+--   [MAPPED (79619009)] rheumatic heart diseases  [rheumatic; mitral stenosis by ICD default]
 
 -- Q1b. How many person-years does each eligible patient contribute to the window?
 -- Tables: patients, encounters | Technique: date calculation, COALESCE

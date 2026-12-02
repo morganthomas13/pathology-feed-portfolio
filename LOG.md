@@ -190,3 +190,48 @@
 - Verify the dental and convulsion codes against the current PI 18 specification.
 - Q?: records per patient by condition (recurrence intensity).
 - Q?: overlap of dental filling findings with caries disorders.
+
+## Mon 30 Nov
+
+### Done
+- PostgreSQL Exercises "Aggregates": all remaining window questions (member count, numbered members, top facility again, rank members by hours, top three revenue, classify facilities, rolling average)
+
+### Learned
+- Window functions keep every row; GROUP BY collapses them. `OVER ()` = all rows, `PARTITION BY` = restart per group, `ORDER BY` inside OVER = running/ranked
+- Windows run after GROUP BY and HAVING, so they can rank group totals, but can't be filtered in WHERE: rank in a CTE, filter outside
+- RANK counts the rows ahead of you; DENSE_RANK counts the scores ahead. Same at `= 1`, different at a cut-off. ROW_NUMBER silently drops ties
+- Always alias window columns; auto-naming differs by engine
+- If an expression appears twice, give it its own CTE step
+- NULL sort order differs by engine (Postgres: first in DESC; DuckDB: last). Handle with COALESCE or `NULLS LAST`
+- COALESCE to 0 when absence means zero (sums, revenue); keep NULL for AVG, MIN, MAX. After a LEFT JOIN, COUNT(*) counts an unmatched row as 1: count a right-hand column
+- AVG skips NULLs, so COALESCE before averaging, at the step where the NULLs appear (after the LEFT JOIN)
+- 15-day rolling window = `ROWS BETWEEN 14 PRECEDING AND CURRENT ROW`. ROWS counts rows, so it needs one row per day (date series)
+- Filter after the window, or the window loses the earlier rows
+- generate_series returns timestamps: cast once at the source to the grain's type (`::date`)
+
+### Open
+- INNER vs LEFT: write a one-line comment above each join for the next week (does an unmatched base row belong in the answer?)
+- Spotting where NULLs first appear in a CTE chain
+- Redo cold on Fri: top three revenue (chained CTEs) and rolling average
+
+## Wed 2 Dec
+
+### Done
+- Q1a complete: chronic group mapped against the AIHW code groups; final code-based map built as two CTEs (condition by code, then category from condition)
+- Sources updated to NHA PI 18, 2024 (METeOR 800169); dental and convulsion codes verified against it
+- Sense check against the 2024 codes: pneumonia (unspecified, J18.9) and acute infective cystitis (N30.0) excluded. Final map: 31 codes (vaccine-preventable 1, acute 14, chronic 16)
+
+### Learned
+- Map what the code says, not the likely cause: "due to diabetes" maps; CKD or hyperglycaemia with no stated cause doesn't
+- Read the codes, not the category name: "diabetes complications" covers the whole E10-E14 headings, including uncomplicated type 2 diabetes
+- "~" in the spec means every code under that heading
+- ICD defaults matter: mitral stenosis with no cause recorded is classed as rheumatic (I05.0); regurgitation isn't unless stated
+- Spec rules about principal diagnosis and procedures filter hospital episodes, so they don't carry over to patient-level cohorts; age rules can be applied at the cohort stage
+- Derive dependent columns from one source (category from condition) so each code is typed once; keep explicit lists and check for NULLs
+- Keyword traps: substrings (immunodeficiency), plurals (teeth) and synonyms (preinfarction syndrome = unstable angina)
+- Check carried-over decisions against the final source: two acute codes from the first pass didn't survive the code-level check
+
+### Open
+- Q1c: apply the asthma age rule (4+ at the index date)
+- Q?: save the map as a view once CREATE is covered (SQLBolt 13-18)
+- Practice: keyword traps (substrings, plurals, synonyms)
