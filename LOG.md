@@ -235,3 +235,29 @@
 - Q1c: apply the asthma age rule (4+ at the index date)
 - Q?: save the map as a view once CREATE is covered (SQLBolt 13-18)
 - Practice: keyword traps (substrings, plurals, synonyms)
+
+## Thu 3 Dec
+
+### Done
+- NOT EXISTS cold self-test (new question: disorders never given as an encounter reason): passed, 74 disorders; confirmed by reconciliation (113 + 74 = 187; 113 + 2 = 115)
+- Cold redos: top three revenue (chained CTEs, INNER JOIN) and rolling average
+
+### Findings
+- DQ: 2 disorder codes given as encounter reasons have no matching condition record (sudden cardiac death; major depression single episode, where conditions holds major depressive disorder)
+
+### Learned
+- An independent check must not share the logic it's checking; a check built on the same filtered list agrees with its own bug
+- When a prediction misses, work backwards from the result to find which assumption failed (here, that two code lists fully overlapped)
+- encounters.REASONCODE is what the visit was for; conditions.ENCOUNTER is where a condition was recorded. A reason doesn't have to become a condition record (FHIR models them separately)
+- DQ labels: error (breaks a guaranteed rule), inconsistency (allowed but likely unintended), documented feature (by design)
+- SNOMED granularity: a more specific child code doesn't match its parent on exact code
+- The GROUP BY key is what defines one row of the answer (a day here), not necessarily the join column; every selected column is grouped or aggregated
+- ORDER BY inside OVER sets how ranks are calculated, not the output order; only a final ORDER BY guarantees order
+- WHERE runs before window functions, so filter in an outer query (found while debugging)
+- Orphans in an enrichment LEFT JOIN are handled around the query (foreign keys, DQ orphan checks), not patched inside it; never COALESCE a missing price to 0
+
+### Open
+- Practice: reread WHERE when reusing a query (repeat item); note anything removed while debugging so it goes back; comment above each join (INNER vs LEFT)
+- Window practice still to do: LAG/LEAD and PARTITION BY (DataLemur not reached)
+- DQ pack candidate: reason codes with no matching condition
+- Q?: encounter-level view by REASONCODE (after Gate 1)

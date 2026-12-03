@@ -1,10 +1,9 @@
--- week2.sql: Week 2 (23–29 Nov 2026)
--- Tests: drills 1–3 and the CTE rewrite test (Q9, Q6, Q8 from week1.sql).
+-- week2.sql: Week 2 analysis and tests (started 23 Nov 2026; analysis continues through weeks 3-4)
+-- Tests: drills 1-3, the CTE rewrite test (Q9, Q6, Q8 from week1.sql) and the week 3 NOT EXISTS self-test.
 -- Analysis: four questions defined in ANALYSIS_PLAN.md (plan set 29 Nov 2026, before any outcome queries).
 
-
 -- =====================================================================
--- Drills
+-- Drills and self-tests
 -- =====================================================================
 
 -- 1. List the patients who never had an emergency encounter using NOT EXISTS
@@ -52,6 +51,41 @@ WHERE EXISTS (SELECT 1
               WHERE p.Id = e.PATIENT AND e.ENCOUNTERCLASS = 'emergency')
 GROUP BY p.GENDER, t.n_total_patients;
 
+-- Week 3 self-test: NOT EXISTS, cold and unaided (Thu 3 Dec)
+-- Which disorders are never given as the reason for an encounter? For each distinct disorder in conditions
+--   (DESCRIPTION LIKE '%(disorder)'), return CODE, DESCRIPTION and the number of distinct patients with it,
+--   where the code never appears as an encounter REASONCODE. Sort by patients, highest first.
+-- Grain: one row per distinct disorder code (CODE and DESCRIPTION are 1:1).
+-- Check: 187 distinct disorders in conditions; 115 distinct disorder codes given as encounter reasons.
+--        Predicted 187 - 115 = 72; actual 74. Reconciled below: 113 condition disorders appear as reasons
+--        (187 - 74), and 2 reason disorders have no condition record (113 + 2 = 115).
+-- Result: 74 disorders are never given as an encounter reason. Passed (NOT EXISTS written cold).
+-- Practice: the first attempt filtered the reason list on encounters.DESCRIPTION (the encounter type, not the
+--   reason), reused from an older query; the first check used the same filtered list, so it agreed with the bug.
+WITH reason_codes AS (
+SELECT DISTINCT REASONCODE
+FROM 'encounters.csv'
+)
+
+SELECT c.CODE, c.DESCRIPTION, COUNT(DISTINCT c.PATIENT) AS n_patients
+FROM 'conditions.csv' AS c
+WHERE c.DESCRIPTION LIKE '%(disorder)'
+      AND NOT EXISTS (SELECT 1
+                      FROM reason_codes AS r
+                      WHERE c.CODE = r.REASONCODE)
+GROUP BY c.CODE, c.DESCRIPTION
+ORDER BY n_patients DESC;
+
+-- Reconciliation: disorder codes given as encounter reasons with no record in conditions
+-- Result: 2 (sudden cardiac death; major depression, single episode).
+-- DQ: reason codes with no matching condition. Likely a documented feature (a reason needn't become a condition
+--   record); the depression code is a more specific SNOMED child of major depressive disorder (370143000).
+SELECT DISTINCT e.REASONCODE, e.REASONDESCRIPTION
+FROM 'encounters.csv' AS e
+WHERE e.REASONDESCRIPTION LIKE '%(disorder)'
+      AND NOT EXISTS (SELECT 1
+                      FROM 'conditions.csv' AS c
+                      WHERE c.CODE = e.REASONCODE);
 
 -- =====================================================================
 -- CTE rewrite test
@@ -212,7 +246,6 @@ FROM 'patients.csv' AS p
 LEFT JOIN not_cr_gender_count AS gc
 ON p.GENDER = gc.GENDER
 GROUP BY p.GENDER, gc.n_no_cr;
-
 
 -- =====================================================================
 -- Plan checks (28–29 Nov): evidence for decisions in ANALYSIS_PLAN.md
@@ -393,7 +426,7 @@ ORDER BY aihw_condition DESC;
 
 -- Step 3: final code-based map
 -- Check: expected 31 codes (vaccine-preventable 1, acute 14, chronic 16); no row with a condition but no category.
--- Actual: Counts match the expected codes and category breakdown (vaccine-preventable 1, acute 14, chronic 16)
+-- Actual: 31 codes (vaccine-preventable 1, acute 14, chronic 16); 0 rows with a condition but no category. Matched.
 WITH code_desc_aihw_cond AS (
 SELECT DISTINCT CODE,
        DESCRIPTION,
@@ -488,6 +521,7 @@ ORDER BY aihw_pph_category, aihw_condition;
 
 -- Q1c. Which eligible patients are in the preventable cohort at the index date?
 -- Tables: patients, conditions | Technique: CTE, EXISTS
+-- Note: asthma counts only for patients aged 4+ at the index date (AIHW age rule; see Q1a).
 -- Check:
 
 -- Q1d. How big is each cohort (size rule), and what is its age band, gender and county make-up?
@@ -559,3 +593,8 @@ ORDER BY aihw_pph_category, aihw_condition;
 -- Q?: condition grouping for sparse AIHW categories (check at Q4a)
 -- Q?: records per patient by condition (recurrence intensity)
 -- Q?: overlap of dental filling findings with caries disorders
+-- Q?: encounter-level view: share of the preventable cohort's window cost where REASONCODE is a mapped
+--     PPH code (closest to AIHW principal diagnosis; ~35% of encounters have no reason). Compare with
+--     the cohort excess. Cap 40 min; after Gate 1.
+-- Q?: save the Q1a map as a view once CREATE is covered (SQLBolt 13-18), instead of repeating the CTE.
+-- DQ candidate (week 3 pack): reason codes with no matching condition (2 disorder codes; see self-test).
