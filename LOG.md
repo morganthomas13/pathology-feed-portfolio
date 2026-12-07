@@ -261,3 +261,58 @@
 - Window practice still to do: LAG/LEAD and PARTITION BY (DataLemur not reached)
 - DQ pack candidate: reason codes with no matching condition
 - Q?: encounter-level view by REASONCODE (after Gate 1)
+
+## Sat 5 Dec
+
+**Done**
+- Laid out the DQ pack in `sql/dq_checks.sql`: 10 numbered checks, each with Rule / Predict / Result / Likely cause headers; unused candidates moved to a Parked block.
+- DQ01–DQ05 written and run. DQ06 design step: profiled every numeric observation code.
+
+**Findings**
+- DQ01: 0 encounters whose patient doesn't exist.
+- DQ02: no duplicate Ids in patients or encounters.
+- DQ03: 262 extra copies of exact duplicate observations (524 rows in total, 262 groups x 2). Cause unresolved: recorded twice, or repeat tests sharing a timestamp.
+- DQ04: 0 observations dated before the patient's birth (compared on the UTC calendar day).
+- DQ05: 15 numeric results with no units. Risser sign and posture are unitless by design (10 rows); Cobb angle never has units (5 rows), a systematic inconsistency.
+- DQ06 profile: every value under a numeric code casts to a number. Some codes carry two UNITS (eGFR, troponin, AST).
+
+**Learned**
+- A DQ check returns the failing records at the rule's grain (key plus the tested columns); zero rows means pass, as in dbt tests. Summaries are built from that.
+- Three duplicate views: GROUP BY HAVING lists each duplicated key once; ROW_NUMBER with `rn > 1` returns the extra copies to remove; a windowed COUNT shows every copy side by side.
+- Investigate copies before removing them (exact or conflicting). Which copy to keep is the data owner's call; reproduce and fix at source.
+- PARTITION BY and GROUP BY treat NULLs as matching. Use `COUNT(*)`, not `COUNT(col)`, in duplicate checks.
+- TIMESTAMPTZ is an instant shown in the session time zone; DATE is a calendar label with no zone.
+- TRY_CAST returns NULL instead of an error when a value won't convert.
+- Include row identity in check outputs, and keep WHERE and SELECT expressions matching.
+- A missing comma between columns becomes a silent alias.
+
+**Open**
+- DQ03: what do the 40 affected encounters share?
+- Codes with two UNITS values.
+
+## Mon 7 Dec
+
+**Done**
+- DQ06 (numeric results outside a plausible range) and DQ07 (reason codes with no matching condition) written and run.
+
+**Findings**
+- DQ06: 34 rows, matching the prediction. LDL 5 rows (-19.3 to -0.6), likely a Friedewald calculation despite the direct-assay code. Blood creatinine 29 rows (40.1 to 137.4) from 15 patients, 6 of whom account for 20 rows as repeat results, likely a generator artifact. Vital signs: 0 rows.
+- DQ07: 21 encounters across the 2 expected disorder codes (sudden cardiac death; major depression, single episode).
+
+**Learned**
+- A VALUES CTE builds a small reference table inside a query. Holding ranges as data (code, low, high) instead of CASE branches means adding a code is adding a row. In production the same idea is a reference table or a dbt seed.
+- WHERE runs before SELECT, so most engines can't filter on a SELECT alias (DuckDB is lenient). Compute once in a CTE, then filter on the column by name.
+- `NOT BETWEEN low AND high` writes the test once; BETWEEN includes both bounds.
+- INNER JOIN to the ranges tests only codes with a range; a LEFT JOIN would also surface codes missing one.
+- Plausible ranges come from a standard where one exists (OHDSI DQD). Otherwise, reason from the most extreme real case and state the assumption.
+- Check where the data sits before saying a bound doesn't matter: values running right up to a bound make the count sensitive to it.
+- Spotting outliers without domain knowledge: a max far above the average, or two versions of the same test that disagree.
+- From a profile you can predict which codes fail but only a minimum row count.
+- Encounter reasons are modelled separately from conditions (as in FHIR), so a finding given as a reason needn't have a condition record; a disorder should.
+- Code-level matching (the code exists anywhere) is weaker than patient-level matching (this patient has it).
+
+**Open**
+- DQ06: recompute LDL from TC, HDL and TG for the same encounter.
+- DQ06: blood creatinine values by band; do the 15 patients have kidney disease conditions?
+- DQ07: do the sudden cardiac death encounters fall at the patient's DEATHDATE? Do the depression patients carry a different depression code?
+- DQ07: patient-level version of the rule.
