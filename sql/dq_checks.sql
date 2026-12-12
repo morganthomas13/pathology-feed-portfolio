@@ -1,7 +1,7 @@
 -- Data-quality checks: Synthea data
 -- Built from findings in 00_profile.sql.
 
--- ===== Week 1 priority checks (profiling for the Week 1 analysis) =====
+-- ===== Priority checks (profiling for the week1.sql analysis) =====
 
 -- Check: each encounter CODE has exactly one DESCRIPTION (and the reverse)
 -- Why: the cost and service-type questions group by CODE or DESCRIPTION
@@ -108,7 +108,7 @@ ORDER BY total_base DESC;
 --   or complexity.
 
 -- Check: TOTAL_CLAIM_COST range and distinct values, and whether it varies within a class and CODE pair
--- Why: Q2, Q3, Q9 and Q10 show it alongside base cost; Week 2 chooses which measure to carry forward
+-- Why: Q2, Q3, Q9 and Q10 show it alongside base cost; the later analysis carries TOTAL_CLAIM_COST forward
 SELECT MAX(TOTAL_CLAIM_COST) AS max_claim_cost,
        MIN(TOTAL_CLAIM_COST) AS min_claim_cost,
        (SELECT COUNT(*) FROM
@@ -136,7 +136,7 @@ SELECT COUNT(*) AS n
 -- Q?: The $234k claim is one encounter with three conditions (see Q3); which encounter types carry the other
 --   large claims?
 
--- ===== Week 3 DQ pack =====
+-- ===== DQ pack: 10 checks =====
 -- Each query returns only the failing rows (no rows = pass).
 -- Likely cause labels: error (breaks a guaranteed rule); inconsistency (allowed but likely unintended);
 --   documented feature (by design in Synthea).
@@ -207,7 +207,7 @@ ORDER BY Id;
 --   Synthea's timestamp behaviour isn't confirmed yet.
 -- Q?: what do the 40 affected encounters share? Join to encounters (class, description); compare
 --   observation DATE with encounter START and STOP; check whether repeat CODEs in other encounters
---   get their own DATE. Cap 40 min; after Gate 1.
+--   get their own DATE.
 
 -- Check: extra copies to remove (ROW_NUMBER, n_row > 1)
 WITH duplicate_rows AS (
@@ -311,8 +311,7 @@ WHERE LOWER(TYPE) = 'numeric'
 GROUP BY CODE, DESCRIPTION, UNITS
 ORDER BY n_rows DESC;
 
--- Create a value range CTE and join to observations:
-
+-- Check: ranges held in a VALUES CTE, joined to observations, then flagged and filtered
 WITH lab_ranges (code, low, high) AS (
     VALUES
         ('8480-6',   20,  300),   -- Systolic BP (mm[Hg]): DQD
@@ -325,12 +324,13 @@ WITH lab_ranges (code, low, high) AS (
 ),
 range_flag AS (
 SELECT o.DATE, o.PATIENT, o.ENCOUNTER, o.CODE, o.DESCRIPTION, o.VALUE, o.UNITS,
-       l.low, l.high, 
-       CASE WHEN 
-                 TRY_CAST(o.VALUE AS DOUBLE) NOT BETWEEN l.low AND l.high 
-                 THEN 'out of range' 
+       l.low, l.high,
+       CASE WHEN
+                 TRY_CAST(o.VALUE AS DOUBLE) NOT BETWEEN l.low AND l.high
+                 THEN 'out of range'
       END as out_of_range
 FROM 'observations.csv' AS o
+-- INNER: only codes with a defined range can be tested; a LEFT JOIN would also surface codes missing a range
 INNER JOIN lab_ranges AS l
 ON o.CODE = l.code
 )
@@ -339,6 +339,7 @@ SELECT DATE, PATIENT, ENCOUNTER, CODE, DESCRIPTION, VALUE, UNITS, low, high, out
 FROM range_flag
 WHERE out_of_range = 'out of range'
 ORDER BY DATE, PATIENT, ENCOUNTER, CODE;
+
 
 -- DQ07: Reason codes with no matching condition
 -- Rule: every disorder given as encounters.REASONCODE also appears as a CODE in conditions
@@ -352,6 +353,7 @@ ORDER BY DATE, PATIENT, ENCOUNTER, CODE;
 --   patients.DEATHDATE, not as a condition (test: DEATHDATE at or near the encounter START).
 --   Major depression, single episode: inconsistency; the same idea may be coded differently in
 --   conditions, e.g. major depressive disorder (test: other depression codes for these patients).
+-- Q?: patient-level version: encounters whose disorder reason isn't among that patient's conditions.
 
 SELECT e.Id, e.START, e.PATIENT, e.REASONCODE, e.REASONDESCRIPTION
 FROM 'encounters.csv' AS e
@@ -361,43 +363,356 @@ WHERE NOT EXISTS (SELECT 1
       AND e.REASONDESCRIPTION LIKE '%(disorder)'
 ORDER BY e.REASONCODE, e.REASONDESCRIPTION, e.PATIENT, e.START;
 
+
 -- DQ08: SSN shared by more than one patient
 -- Rule: each SSN belongs to one patient
 -- Profiling found: 999-41-9812
--- Predict:
--- Result:
--- Likely cause:
+-- Predict: 2 patients share one SSN (from profiling).
+-- Result: 2 rows; matched prediction. One SSN (999-41-9812) shared by two clearly different people
+--   (different names, genders, addresses; born 1916 and 2009).
+-- Likely cause: inconsistency, generator artifact. Every SSN starts with 999 (1,159 of 1,159), a range
+--   never issued as a real SSN, so Synthea draws them at random from about 1 million values. With 1,159
+--   patients, one shared number is about what chance alone would produce.
+--   In real data, SSNs are never reassigned, so a shared SSN would be an error or misuse (e.g. a
+--   deceased person's number reused) and would go to administrative investigation.
+
+WITH duplicates AS (
+SELECT Id, BIRTHDATE, SSN, FIRST, MIDDLE, LAST, GENDER, ADDRESS,
+       COUNT(*) OVER(PARTITION BY SSN) AS n_copies
+FROM 'patients.csv'
+    )
+
+SELECT Id, BIRTHDATE, SSN, FIRST, MIDDLE, LAST, GENDER, ADDRESS, n_copies
+FROM duplicates
+WHERE n_copies > 1
+ORDER BY SSN, Id, BIRTHDATE;
+
+-- Investigation: does every SSN start with 999, a range never issued? (Yes: 1,159 of 1,159)
+SELECT COUNT(SSN) AS n_999
+FROM 'patients.csv'
+WHERE SSN LIKE '999%';
 
 
--- DQ09: Acute disorders still open (no STOP) for living patients
--- Rule: an acute disorder has a STOP date unless the patient died during the episode
--- Acute definition used:
--- Predict:
--- Result:
--- Likely cause:
+-- DQ09: Acute disorder episodes lasting longer than clinically plausible (warning)
+-- Rule: an episode of an acute code that is expected to resolve shouldn't last longer than a clinically
+--   plausible duration for that code, whether closed or still open. Severity: warning (unusual, not
+--   impossible); flagged episodes are for review, not removal.
+-- Acute definition used: the 14 acute codes in the AIHW map (week2.sql), reused as CTEs below.
+-- Design: open duration runs from START to DEATHDATE for deceased patients and to the data end date
+--   (8 Nov 2026) for living patients. Open durations are time so far (a lower bound), so they are
+--   tested against the thresholds, not used to set them.
+-- Profile (queries below): 312 open episodes across 8 of the 14 codes. Loss of teeth, seizure disorder,
+--   recurrent UTI and epilepsy have no closed episodes and starts back to 1923: long-term states, open by
+--   design, so not tested here (tested for closure separately). Open otitis media, acute viral
+--   pharyngitis and most open gingivitis episodes started in 2026 (right-censoring). Closed episodes:
+--   9 codes; gingival disease, primary dental caries and infection of tooth close in 0-1 days (nothing
+--   to test); otitis media (median 103.5 days, max 1,089) and gingivitis (median 14, max 609) have tails.
+-- Finding: the AIHW "acute" category describes the type of hospitalisation, not how long a condition
+--   lasts, so some mapped acute codes are long-term.
+-- Thresholds (days, in a VALUES CTE): plausible upper bounds, not typical durations. Pharyngitis and
+--   strep throat 30 (NICE NG84: about 1 week); otitis media 365 (about 95% of glue ear resolves within
+--   a year; BMJ Clinical Evidence); urinary tract infectious disease 30 (about 6 days untreated, NHS
+--   Scotland; 3-7 days of antibiotics, NICE QS90); pyelonephritis 60 (7-14 days of antibiotics, AAFP);
+--   eclampsia 224 (onset from about 20 weeks of pregnancy, resolves within 12 weeks of delivery, CMAJ);
+--   gingivitis 365 (10-14 days once treated, but the chronic plaque-induced form is common).
+-- Predict (from the profile maxes; not written before the run): otitis media, gingivitis and the
+--   68566005 episode fail; all other codes pass.
+-- Result: 8 rows. Otitis media 6 of 182 episodes (about 3%; 4 just over at 379-384 days, 2 well
+--   over at 895 and 1,089), all closed. Gingivitis 1 (609 days, closed). Urinary tract infectious
+--   disease 1 (open 28,569 days, about 78 years; the code's only record).
+-- Sensitivity: the otitis count depends on the threshold (4 of 6 sit within 20 days of it); accepted as
+--   this is a warning, and about 3% is close to the share of glue ear expected to last beyond a year.
+-- Likely cause: otitis media and gingivitis: plausible long episodes (persistent glue ear; untreated
+--   chronic gingivitis), flagged for review. Urinary tract infectious disease: inconsistency; repeat
+--   infections would normally be coded as recurrent UTI (197927001), not one first episode left open.
+-- Q?: the urinary tract infectious disease patient's other UTI records around the same START.
+
+-- Profile: open acute episodes by code
+WITH code_desc_aihw_cond AS (
+SELECT DISTINCT CODE,
+       DESCRIPTION,
+       CASE WHEN CODE = 61977001 THEN 'hepatitis B'
+            WHEN CODE IN (128613002,84757009) THEN 'convulsions and epilepsy'
+            WHEN CODE IN (66383009,18718003,109570002,427898007,37320007) THEN 'dental conditions'
+            WHEN CODE IN (195662009,43878008,65363002) THEN 'ear, nose and throat infections'
+            WHEN CODE = 198992004 THEN 'eclampsia'
+            WHEN CODE IN (197927001,45816000,68566005) THEN 'urinary tract infections (including kidney infections)'
+            WHEN CODE = 4557003 THEN 'angina'
+            WHEN CODE IN (195967001,233678006) THEN 'asthma'
+            WHEN CODE IN (87433001,185086009) THEN 'chronic obstructive pulmonary disease (COPD)'
+            WHEN CODE IN (88805009,84114007) THEN 'congestive cardiac failure'
+            WHEN CODE IN (44054006,127013003,90781000119102,157141000119108,1551000119108,368581000119106,60951000119105) THEN 'diabetes complications'
+            WHEN CODE = 59621000 THEN 'hypertension'
+            WHEN CODE = 79619009 THEN 'rheumatic heart diseases'
+        END AS aihw_condition
+FROM 'conditions.csv'
+  ),
+aihw_pph_snomed_map AS (
+SELECT CODE,
+       DESCRIPTION,
+       aihw_condition,
+       CASE WHEN aihw_condition = 'hepatitis B' THEN 'vaccine-preventable'
+            WHEN aihw_condition IN ('convulsions and epilepsy', 'dental conditions', 'ear, nose and throat infections',
+                                    'eclampsia', 'urinary tract infections (including kidney infections)') THEN 'acute'
+            WHEN aihw_condition IN ('angina', 'asthma', 'chronic obstructive pulmonary disease (COPD)', 'congestive cardiac failure',
+                                    'diabetes complications', 'hypertension', 'rheumatic heart diseases') THEN 'chronic'
+        END AS aihw_pph_category
+FROM code_desc_aihw_cond
+WHERE aihw_condition IS NOT NULL
+)
+
+SELECT c.CODE, c.DESCRIPTION, a.aihw_condition, a.aihw_pph_category, COUNT(*) AS n_records
+FROM 'conditions.csv' AS c
+-- INNER: only mapped acute codes are tested
+INNER JOIN aihw_pph_snomed_map AS a
+ON c.CODE = a.CODE AND a.aihw_pph_category = 'acute'
+WHERE c.STOP IS NULL
+GROUP BY c.CODE, c.DESCRIPTION, a.aihw_condition, a.aihw_pph_category
+ORDER BY n_records DESC;
+
+-- Profile: open acute episodes by code and START year (the map CTEs are repeated: a CTE lasts for one statement)
+WITH code_desc_aihw_cond AS (
+SELECT DISTINCT CODE,
+       DESCRIPTION,
+       CASE WHEN CODE = 61977001 THEN 'hepatitis B'
+            WHEN CODE IN (128613002,84757009) THEN 'convulsions and epilepsy'
+            WHEN CODE IN (66383009,18718003,109570002,427898007,37320007) THEN 'dental conditions'
+            WHEN CODE IN (195662009,43878008,65363002) THEN 'ear, nose and throat infections'
+            WHEN CODE = 198992004 THEN 'eclampsia'
+            WHEN CODE IN (197927001,45816000,68566005) THEN 'urinary tract infections (including kidney infections)'
+            WHEN CODE = 4557003 THEN 'angina'
+            WHEN CODE IN (195967001,233678006) THEN 'asthma'
+            WHEN CODE IN (87433001,185086009) THEN 'chronic obstructive pulmonary disease (COPD)'
+            WHEN CODE IN (88805009,84114007) THEN 'congestive cardiac failure'
+            WHEN CODE IN (44054006,127013003,90781000119102,157141000119108,1551000119108,368581000119106,60951000119105) THEN 'diabetes complications'
+            WHEN CODE = 59621000 THEN 'hypertension'
+            WHEN CODE = 79619009 THEN 'rheumatic heart diseases'
+        END AS aihw_condition
+FROM 'conditions.csv'
+  ),
+aihw_pph_snomed_map AS (
+SELECT CODE,
+       DESCRIPTION,
+       aihw_condition,
+       CASE WHEN aihw_condition = 'hepatitis B' THEN 'vaccine-preventable'
+            WHEN aihw_condition IN ('convulsions and epilepsy', 'dental conditions', 'ear, nose and throat infections',
+                                    'eclampsia', 'urinary tract infections (including kidney infections)') THEN 'acute'
+            WHEN aihw_condition IN ('angina', 'asthma', 'chronic obstructive pulmonary disease (COPD)', 'congestive cardiac failure',
+                                    'diabetes complications', 'hypertension', 'rheumatic heart diseases') THEN 'chronic'
+        END AS aihw_pph_category
+FROM code_desc_aihw_cond
+WHERE aihw_condition IS NOT NULL
+)
+
+SELECT c.CODE, c.DESCRIPTION, a.aihw_condition, a.aihw_pph_category,
+       YEAR(c.START) AS year_start, COUNT(*) AS n_records
+FROM 'conditions.csv' AS c
+-- INNER: only mapped acute codes are tested
+INNER JOIN aihw_pph_snomed_map AS a
+ON c.CODE = a.CODE AND a.aihw_pph_category = 'acute'
+WHERE c.STOP IS NULL
+GROUP BY c.CODE, c.DESCRIPTION, a.aihw_condition, a.aihw_pph_category, YEAR(c.START)
+ORDER BY year_start, c.CODE;
+
+-- Profile: open episodes by code, with duration so far (to DEATHDATE or the data end date)
+-- Result: long-term codes (loss of teeth, seizure disorder, recurrent UTI, epilepsy) run to years or
+--   decades, with a wide spread as some started recently. Codes that resolve (gingivitis, otitis media,
+--   acute viral pharyngitis) are open for days to months only (max 271 days): recent starts still
+--   running at the data end. Anomaly: one urinary tract infectious disease episode (68566005) open
+--   28,569 days (about 78 years).
+WITH code_desc_aihw_cond AS (
+SELECT DISTINCT CODE,
+       DESCRIPTION,
+       CASE WHEN CODE = 61977001 THEN 'hepatitis B'
+            WHEN CODE IN (128613002,84757009) THEN 'convulsions and epilepsy'
+            WHEN CODE IN (66383009,18718003,109570002,427898007,37320007) THEN 'dental conditions'
+            WHEN CODE IN (195662009,43878008,65363002) THEN 'ear, nose and throat infections'
+            WHEN CODE = 198992004 THEN 'eclampsia'
+            WHEN CODE IN (197927001,45816000,68566005) THEN 'urinary tract infections (including kidney infections)'
+            WHEN CODE = 4557003 THEN 'angina'
+            WHEN CODE IN (195967001,233678006) THEN 'asthma'
+            WHEN CODE IN (87433001,185086009) THEN 'chronic obstructive pulmonary disease (COPD)'
+            WHEN CODE IN (88805009,84114007) THEN 'congestive cardiac failure'
+            WHEN CODE IN (44054006,127013003,90781000119102,157141000119108,1551000119108,368581000119106,60951000119105) THEN 'diabetes complications'
+            WHEN CODE = 59621000 THEN 'hypertension'
+            WHEN CODE = 79619009 THEN 'rheumatic heart diseases'
+        END AS aihw_condition
+FROM 'conditions.csv'
+  ),
+aihw_pph_snomed_map AS (
+SELECT CODE,
+       DESCRIPTION,
+       aihw_condition,
+       CASE WHEN aihw_condition = 'hepatitis B' THEN 'vaccine-preventable'
+            WHEN aihw_condition IN ('convulsions and epilepsy', 'dental conditions', 'ear, nose and throat infections',
+                                    'eclampsia', 'urinary tract infections (including kidney infections)') THEN 'acute'
+            WHEN aihw_condition IN ('angina', 'asthma', 'chronic obstructive pulmonary disease (COPD)', 'congestive cardiac failure',
+                                    'diabetes complications', 'hypertension', 'rheumatic heart diseases') THEN 'chronic'
+        END AS aihw_pph_category
+FROM code_desc_aihw_cond
+WHERE aihw_condition IS NOT NULL
+),
+open_cond_duration AS (
+SELECT c.CODE, c.DESCRIPTION, a.aihw_condition, a.aihw_pph_category,
+       COALESCE(p.DEATHDATE, DATE '2026-11-08')-c.START AS open_duration
+FROM 'conditions.csv' AS c
+INNER JOIN aihw_pph_snomed_map AS a -- INNER: only mapped acute codes are tested
+ON c.CODE = a.CODE AND a.aihw_pph_category = 'acute'
+LEFT JOIN 'patients.csv' AS p -- LEFT: patients only supplies DEATHDATE (enrichment)
+ON c.PATIENT = p.Id
+WHERE c.STOP IS NULL
+)
+
+SELECT CODE, DESCRIPTION, aihw_condition, aihw_pph_category, COUNT(*) AS n_records,
+       MIN(open_duration) AS min_open,
+       MEDIAN(open_duration) AS med_open,
+       ROUND(AVG(open_duration),1) AS avg_open,
+       MAX(open_duration) AS max_open
+FROM open_cond_duration
+GROUP BY CODE, DESCRIPTION, aihw_condition, aihw_pph_category
+ORDER BY n_records DESC;
+
+-- Profile: closed episodes by code, with duration
+-- Predict: about 10 codes with closed episodes (the 14 less the 4 long-term codes, expected never to
+--   close); durations mostly weeks to months; 68566005 present with short durations.
+-- Result: 9 codes. The 4 long-term codes have no closed episodes, as predicted. 68566005 has none
+--   either: its open episode is the code's only record. Gingival disease, primary dental caries and
+--   infection of tooth close in 0-1 days; throat infections 7-14 days; eclampsia 14-35; pyelonephritis
+--   0-4 (2 episodes). Tails: otitis media (median 103.5, max 1,089) and gingivitis (median 14, max 609).
+WITH code_desc_aihw_cond AS (
+SELECT DISTINCT CODE,
+       DESCRIPTION,
+       CASE WHEN CODE = 61977001 THEN 'hepatitis B'
+            WHEN CODE IN (128613002,84757009) THEN 'convulsions and epilepsy'
+            WHEN CODE IN (66383009,18718003,109570002,427898007,37320007) THEN 'dental conditions'
+            WHEN CODE IN (195662009,43878008,65363002) THEN 'ear, nose and throat infections'
+            WHEN CODE = 198992004 THEN 'eclampsia'
+            WHEN CODE IN (197927001,45816000,68566005) THEN 'urinary tract infections (including kidney infections)'
+            WHEN CODE = 4557003 THEN 'angina'
+            WHEN CODE IN (195967001,233678006) THEN 'asthma'
+            WHEN CODE IN (87433001,185086009) THEN 'chronic obstructive pulmonary disease (COPD)'
+            WHEN CODE IN (88805009,84114007) THEN 'congestive cardiac failure'
+            WHEN CODE IN (44054006,127013003,90781000119102,157141000119108,1551000119108,368581000119106,60951000119105) THEN 'diabetes complications'
+            WHEN CODE = 59621000 THEN 'hypertension'
+            WHEN CODE = 79619009 THEN 'rheumatic heart diseases'
+        END AS aihw_condition
+FROM 'conditions.csv'
+  ),
+aihw_pph_snomed_map AS (
+SELECT CODE,
+       DESCRIPTION,
+       aihw_condition,
+       CASE WHEN aihw_condition = 'hepatitis B' THEN 'vaccine-preventable'
+            WHEN aihw_condition IN ('convulsions and epilepsy', 'dental conditions', 'ear, nose and throat infections',
+                                    'eclampsia', 'urinary tract infections (including kidney infections)') THEN 'acute'
+            WHEN aihw_condition IN ('angina', 'asthma', 'chronic obstructive pulmonary disease (COPD)', 'congestive cardiac failure',
+                                    'diabetes complications', 'hypertension', 'rheumatic heart diseases') THEN 'chronic'
+        END AS aihw_pph_category
+FROM code_desc_aihw_cond
+WHERE aihw_condition IS NOT NULL
+),
+closed_cond_duration AS (
+SELECT c.CODE, c.DESCRIPTION, a.aihw_condition, a.aihw_pph_category,
+       c.STOP-c.START AS closed_duration
+FROM 'conditions.csv' AS c
+INNER JOIN aihw_pph_snomed_map AS a -- INNER: only mapped acute codes are tested
+ON c.CODE = a.CODE AND a.aihw_pph_category = 'acute'
+WHERE c.STOP IS NOT NULL
+)
+
+SELECT CODE, DESCRIPTION, aihw_condition, aihw_pph_category, COUNT(*) AS n_records,
+       MIN(closed_duration) AS min_closed,
+       MEDIAN(closed_duration) AS med_closed,
+       ROUND(AVG(closed_duration),1) AS avg_closed,
+       MAX(closed_duration) AS max_closed
+FROM closed_cond_duration
+GROUP BY CODE, DESCRIPTION, aihw_condition, aihw_pph_category
+ORDER BY n_records DESC;
+
+-- Check: thresholds held in a VALUES CTE, joined to conditions, then flagged and filtered
+-- Not tested: gingival disease, primary dental caries, infection of tooth (close in 0-1 days); loss of
+--   teeth, seizure disorder, epilepsy, recurrent UTI (long-term; tested for closure separately)
+WITH duration_ranges (code, threshold_days) AS (
+    VALUES
+        (195662009,  30),   -- Acute viral pharyngitis: NICE NG84 (about 1 week)
+        (43878008,   30),   -- Streptococcal sore throat: NICE NG84 (about 1 week)
+        (65363002,  365),   -- Otitis media: about 95% of glue ear resolves within a year (BMJ Clinical Evidence)
+        (68566005,   30),   -- Urinary tract infectious disease: about 6 days untreated (NHS Scotland); 3-7 days of antibiotics (NICE QS90)
+        (45816000,   60),   -- Pyelonephritis: 7-14 days of antibiotics (AAFP); allows for complicated cases
+        (198992004, 224),   -- Eclampsia: onset from about 20 weeks of pregnancy; resolves within 12 weeks of delivery (CMAJ)
+        (66383009,  365)    -- Gingivitis: 10-14 days once treated; chronic plaque-induced form is common (warning threshold)
+),
+cond_duration AS (
+SELECT c.PATIENT, c.ENCOUNTER, c.START, c.CODE, c.DESCRIPTION,
+       CASE WHEN c.STOP IS NULL THEN 'open' ELSE 'closed' END AS duration_status,
+       CASE WHEN c.STOP IS NULL THEN COALESCE(p.DEATHDATE, DATE '2026-11-08')-c.START ELSE c.STOP-c.START END AS duration
+FROM 'conditions.csv' AS c
+LEFT JOIN 'patients.csv' AS p -- LEFT: patients only supplies DEATHDATE (enrichment)
+ON c.PATIENT = p.Id
+),
+threshold_warn AS (
+SELECT c.PATIENT, c.ENCOUNTER, c.START, c.CODE, c.DESCRIPTION, c.duration_status, c.duration, d.threshold_days,
+       CASE WHEN c.duration > d.threshold_days THEN 'warning' END AS warn_flag
+FROM cond_duration AS c
+INNER JOIN duration_ranges AS d -- INNER: only codes with a threshold are tested
+ON c.CODE = d.code
+)
+SELECT PATIENT, ENCOUNTER, START, CODE, DESCRIPTION, duration_status, duration, threshold_days, warn_flag
+FROM threshold_warn
+WHERE warn_flag IS NOT NULL
+ORDER BY PATIENT, ENCOUNTER, START, CODE;
 
 
+-- DQ10: STOP before START (conditions and encounters)
+-- Rule: STOP is on or after START in conditions and in encounters. Equal START and STOP passes
+--   (an instant or very short encounter or episode).
+-- Why conditions first: condition dates drive the cohort flags (active at the index date, started in
+--   the lookback) and DQ09's episode durations; a STOP before START would give a negative duration.
+-- NULLs: a comparison with NULL is neither true nor false, so rows with a NULL STOP or START never
+--   appear in this check. Counted separately (query below):
+--   conditions NULL STOP: 10,416 (26.0% of 40,041) (open episodes, by design; acute codes tested in DQ09)
+--   encounters NULL STOP: 0
+--   conditions NULL START: 0
+--   encounters NULL START: 0
+-- Predict: Expect no NULL START for conditions as per profiling, and about 25% of conditions to be NULL STOP.
+--          No NULL START or NULL STOP for encounters as per profiling. Due to the generated data expect all START
+--          and STOP to have STOP on or after START.
+-- Result: 0 rows in both tables; matched prediction. Pass.
+-- Likely cause: none (pass)
 
--- DQ10: Encounters with STOP before START
--- Rule: encounters.STOP is on or after encounters.START
--- Predict:
--- Result:
--- Likely cause:
+SELECT PATIENT, ENCOUNTER, CODE, START, STOP
+FROM 'conditions.csv'
+WHERE STOP < START
+ORDER BY PATIENT, ENCOUNTER, START;
+
+SELECT Id, START, STOP, PATIENT
+FROM 'encounters.csv'
+WHERE STOP < START
+ORDER BY PATIENT, START;
+
+-- NULL counts (rows the ordering check can't see)
+SELECT (SELECT COUNT(*) FROM 'conditions.csv' WHERE STOP IS NULL)  AS conditions_null_stop,
+       (SELECT COUNT(*) FROM 'encounters.csv' WHERE STOP IS NULL)  AS encounters_null_stop,
+       (SELECT COUNT(*) FROM 'conditions.csv' WHERE START IS NULL) AS conditions_null_start,
+       (SELECT COUNT(*) FROM 'encounters.csv' WHERE START IS NULL) AS encounters_null_start;
 
 
-
--- ===== Parked candidates (after the pack; Sunday if time, otherwise after Gate 1) =====
+-- ===== Parked candidates =====
 -- patients: ZIP 00000 with NULL FIPS (possible placeholder data)
 -- patients: oldest patients (born 1915) with no DEATHDATE
+-- patients: completeness of BIRTHDATE, GENDER and COUNTY (used for age bands and grouping)
 -- encounters: encounters dated before the patient's BIRTHDATE
+-- encounters: encounters dated after the patient's DEATHDATE (cost with no person-time behind it)
 -- encounters: encounter duration implausibly long
 -- conditions: conditions starting before the patient's BIRTHDATE
+-- conditions and encounters: condition START and STOP aligned with the recording encounter's dates
 -- observations: observations with no ENCOUNTER (found: 31,911); same rows as those with no CATEGORY?
 -- observations: observation DATE outside its encounter's START and STOP
 -- observations: each observation CODE has exactly one DESCRIPTION
 -- observations: CODE X9999-2 (possible placeholder)
 -- observations: UNITS consistent per CODE; some CODEs carry two UNITS (e.g. eGFR, troponin, AST)
 -- observations: VALUE consistent with TYPE; n_not_numeric = 0 for all numeric codes (one direction checked)
-
 -- Types: FIPS read as BIGINT (should be text). CODE and REASONCODE in encounters and conditions read as BIGINT
--- (low risk; SNOMED IDs never start with 0). Fix types at load in Week 4.
+-- (low risk; SNOMED IDs never start with 0). Fix types at load.
+-- conditions: long-term codes with a STOP (closure; which chronic codes can genuinely remit)
+-- patients: eligibility and person-time (patients with zero or negative person-time in the window)

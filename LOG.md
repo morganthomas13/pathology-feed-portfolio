@@ -316,3 +316,55 @@
 - DQ06: blood creatinine values by band; do the 15 patients have kidney disease conditions?
 - DQ07: do the sudden cardiac death encounters fall at the patient's DEATHDATE? Do the depression patients carry a different depression code?
 - DQ07: patient-level version of the rule.
+
+## Wed 9 Dec
+
+**Done**
+- DQ08 (SSN shared by more than one patient) and DQ10 (STOP before START, widened to conditions and encounters) written and run.
+- DQ09 design set; first profile of open acute episodes run.
+
+**Findings**
+- DQ08: one SSN (999-41-9812) shared by two clearly different people (born 1916 and 2009). Every SSN starts with 999 (1,159 of 1,159), a range never issued as a real SSN, so one random collision is about what chance alone would produce.
+- DQ10: 0 rows with STOP before START in conditions or encounters. 10,416 condition episodes (26.0%) are open (NULL STOP); no NULL STOP in encounters; no NULL START in either table.
+- DQ09 profile: 312 open episodes across 8 of the 14 mapped acute codes. Loss of teeth (152), seizure disorder (50), recurrent UTI (45) and epilepsy (36) are long-term states, open by design, with starts going back to 1923. Every open otitis media (6) and acute viral pharyngitis (3) episode, and 14 of 19 gingivitis episodes, started in 2026: still running when the data ends.
+
+**Learned**
+- The AIHW "acute" category describes the type of hospitalisation, not how long a condition lasts; some mapped acute codes are long-term.
+- Right-censoring: when the observation period ends before an outcome happens, recent episodes look open.
+- Testing an exposure explanation: more people at risk would lift every code, not just one group.
+- SSNs are never reissued, and the 999 range is never issued. Chance collisions grow quickly with the number of records (the birthday problem).
+- A comparison with NULL is neither true nor false, so rows with NULLs drop out of a check silently; count them separately.
+- One rule per check: ordering and completeness are separate rules.
+- A NULL STOP means different things by table: an open episode in conditions, no designed meaning in encounters.
+- Reuse one definition (the map CTE) instead of retyping codes, so checks and analysis can't drift apart.
+- Choose checks against what the analysis relies on, not only from profiling candidates.
+
+**Open**
+- DQ09: classify each acute code as resolves or long-term; closed-episode durations per code; boundaries; final list.
+- Condition and encounter date alignment.
+- Encounters after death; events before birth; completeness of BIRTHDATE, GENDER and COUNTY.
+
+## Sat 12 Dec
+
+**Done**
+- DQ09 finished: acute disorder episodes lasting longer than clinically plausible (warning severity). The DQ pack now has all 10 checks.
+- Open and closed duration profiles per acute code; clinical thresholds for 7 codes, with sources, held in a VALUES CTE.
+
+**Findings**
+- 8 episodes flagged: otitis media 6 of 182 (about 3%, close to the share of glue ear that lasts beyond a year), gingivitis 1, and one urinary tract infectious disease episode open for about 78 years (that code's only record).
+- Four mapped "acute" codes (loss of teeth, seizure disorder, epilepsy, recurrent UTI) never close: long-term states. The AIHW category describes the type of hospitalisation, not how long a condition lasts.
+
+**Learned**
+- MEDIAN skips NULLs like AVG, and averages the two middle values for an even count. Next to AVG, it shows the shape of a tail.
+- An open duration is time so far (a lower bound). Test it against a threshold; don't use it to set one.
+- DQ thresholds should be plausible upper bounds, not typical durations. A threshold at the typical duration flags about half the episodes.
+- Severity: a warning flags unusual records for review; an error breaks a rule.
+- VALUES syntax: each row in its own brackets, rows separated by commas, nothing wrapping the list.
+- A duration check runs in a different direction by code type: an upper bound for codes that resolve, a closure check for long-term codes.
+- With no fixed numbers, predict the shape: which rows stand out, rough magnitude bands, spread and order.
+
+**Open**
+- Long-term codes with a STOP: which chronic codes close, and how that affects who is active at the index date.
+- Whether a long-term episode that started in the lookback but closed before the index date should count, and how to treat one that started before the lookback and closed during it the same way.
+- Eligibility: patients with zero or negative person-time in the window.
+- The urinary tract infectious disease patient's other UTI records around the same START.
