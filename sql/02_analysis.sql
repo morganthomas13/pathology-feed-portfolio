@@ -1,254 +1,11 @@
--- week2.sql: Week 2 analysis and tests (started 23 Nov 2026; analysis continues through weeks 3-4)
--- Tests: drills 1-3, the CTE rewrite test (Q9, Q6, Q8 from week1.sql) and the week 3 NOT EXISTS self-test.
--- Analysis: four questions defined in ANALYSIS_PLAN.md (plan set 29 Nov 2026, before any outcome queries).
+-- 02_analysis.sql: what drives encounter cost? Analysis queries for ANALYSIS_PLAN.md.
+-- Plan set 29 Nov 2026 and revised 13 Dec 2026, both before any outcome queries.
+-- Sections: plan checks (evidence for the design), prerequisite checks (what the cohort and outcome rules
+--   rely on), analysis questions Q1-Q4, parked questions.
+-- Dates: encounter START is a UTC timestamp; compared with plain dates on the Melbourne calendar (see P4).
 
 -- =====================================================================
--- Drills and self-tests
--- =====================================================================
-
--- 1. List the patients who never had an emergency encounter using NOT EXISTS
--- Answer: 358 patients, which reconciles against 1,159 total patients - 801 patients with an
--- emergency ENCOUNTERCLASS
-SELECT a.Id
-FROM 'patients.csv' AS a
-WHERE NOT EXISTS (SELECT 1
-                  FROM 'encounters.csv' AS b
-                  WHERE a.Id = b.PATIENT AND b.ENCOUNTERCLASS = 'emergency');
-
--- 2. List the patients who never had an emergency encounter using LEFT JOIN, IS NULL
--- Answer: 358 patients, matching drill 1
-
--- 2a. Filter inside the joined block
-SELECT p.Id
-FROM 'patients.csv' AS p
-LEFT JOIN (SELECT DISTINCT PATIENT FROM 'encounters.csv' WHERE ENCOUNTERCLASS = 'emergency') AS e
-ON p.Id = e.PATIENT
-WHERE e.PATIENT IS NULL;
-
--- 2b. Filter in the ON clause (preferred for a one-off filter)
--- Note: the emergency filter must sit in ON. In the outer WHERE it returns 0 rows.
-SELECT p.Id
-FROM 'patients.csv' AS p
-LEFT JOIN 'encounters.csv' AS e
-  ON p.Id = e.PATIENT AND e.ENCOUNTERCLASS = 'emergency'
-WHERE e.PATIENT IS NULL;
-
--- 3. By gender, how many patients have had at least one emergency encounter,
---    out of how many patients in total. All in one query, with one row per gender showing both counts.
--- Answer: M 372 + F 429 = 801 and M 578 + F 581 = 1,159
-WITH total_gender_count AS (
-SELECT GENDER, COUNT(*) AS n_total_patients
-FROM 'patients.csv'
-GROUP BY GENDER
-)
-
-SELECT p.GENDER, COUNT(*) AS n_emergency_patients, t.n_total_patients
-FROM 'patients.csv' AS p
-LEFT JOIN total_gender_count AS t
-ON p.GENDER = t.GENDER
-WHERE EXISTS (SELECT 1
-              FROM 'encounters.csv' AS e
-              WHERE p.Id = e.PATIENT AND e.ENCOUNTERCLASS = 'emergency')
-GROUP BY p.GENDER, t.n_total_patients;
-
--- Week 3 self-test: NOT EXISTS, cold and unaided (Thu 3 Dec)
--- Which disorders are never given as the reason for an encounter? For each distinct disorder in conditions
---   (DESCRIPTION LIKE '%(disorder)'), return CODE, DESCRIPTION and the number of distinct patients with it,
---   where the code never appears as an encounter REASONCODE. Sort by patients, highest first.
--- Grain: one row per distinct disorder code (CODE and DESCRIPTION are 1:1).
--- Check: 187 distinct disorders in conditions; 115 distinct disorder codes given as encounter reasons.
---        Predicted 187 - 115 = 72; actual 74. Reconciled below: 113 condition disorders appear as reasons
---        (187 - 74), and 2 reason disorders have no condition record (113 + 2 = 115).
--- Result: 74 disorders are never given as an encounter reason. Passed (NOT EXISTS written cold).
--- Practice: the first attempt filtered the reason list on encounters.DESCRIPTION (the encounter type, not the
---   reason), reused from an older query; the first check used the same filtered list, so it agreed with the bug.
-WITH reason_codes AS (
-SELECT DISTINCT REASONCODE
-FROM 'encounters.csv'
-)
-
-SELECT c.CODE, c.DESCRIPTION, COUNT(DISTINCT c.PATIENT) AS n_patients
-FROM 'conditions.csv' AS c
-WHERE c.DESCRIPTION LIKE '%(disorder)'
-      AND NOT EXISTS (SELECT 1
-                      FROM reason_codes AS r
-                      WHERE c.CODE = r.REASONCODE)
-GROUP BY c.CODE, c.DESCRIPTION
-ORDER BY n_patients DESC;
-
--- Reconciliation: disorder codes given as encounter reasons with no record in conditions
--- Result: 2 (sudden cardiac death; major depression, single episode).
--- DQ: reason codes with no matching condition. Likely a documented feature (a reason needn't become a condition
---   record); the depression code is a more specific SNOMED child of major depressive disorder (370143000).
-SELECT DISTINCT e.REASONCODE, e.REASONDESCRIPTION
-FROM 'encounters.csv' AS e
-WHERE e.REASONDESCRIPTION LIKE '%(disorder)'
-      AND NOT EXISTS (SELECT 1
-                      FROM 'conditions.csv' AS c
-                      WHERE c.CODE = e.REASONCODE);
-
--- =====================================================================
--- CTE rewrite test
--- =====================================================================
-
--- CTE rewrite test: week1.sql Q9
--- Result: matches week 1 exactly (same column labels and values)
--- Note: column aliasing should have a standard syntax for easier readability. A GROUP BY on a CASE label
---       with ROLLUP would read encounters once instead of three times.
-WITH chronic_recurring_list AS (
-    SELECT PATIENT
-    FROM 'conditions.csv'
-    WHERE STOP IS NULL AND DESCRIPTION LIKE '%(disorder)'      -- chronic: any open episode
-
-    UNION
-
-    SELECT PATIENT
-    FROM 'conditions.csv'
-    WHERE STOP IS NOT NULL AND DESCRIPTION LIKE '%(disorder)'  -- recurring: 2+ closed episodes
-    GROUP BY PATIENT, CODE
-    HAVING COUNT(*) > 1
-),
-cr_costs AS (
-    SELECT COUNT(*) AS num_cr_patients_encounters,
-           ROUND(AVG(BASE_ENCOUNTER_COST), 2) AS avg_cr_patients_base_cost,
-           ROUND(AVG(TOTAL_CLAIM_COST), 2) AS avg_cr_patients_total_cost,
-           ROUND(SUM(BASE_ENCOUNTER_COST), 2) AS sum_cr_patients_base_cost,
-           ROUND(SUM(TOTAL_CLAIM_COST), 2) AS sum_cr_patients_total_cost,
-           ROUND(SUM(BASE_ENCOUNTER_COST) / COUNT(DISTINCT PATIENT), 2) AS cr_per_patients_base_cost,
-           ROUND(SUM(TOTAL_CLAIM_COST) / COUNT(DISTINCT PATIENT), 2) AS cr_per_patients_total_cost
-    FROM 'encounters.csv' AS e
-    WHERE EXISTS (SELECT 1
-                  FROM chronic_recurring_list AS cr
-                  WHERE cr.PATIENT = e.PATIENT)
-),
-all_patients_costs AS (
-    SELECT COUNT(*) AS num_all_patients_encounters,
-           ROUND(AVG(BASE_ENCOUNTER_COST), 2) AS avg_all_patients_base_cost,
-           ROUND(AVG(TOTAL_CLAIM_COST), 2) AS avg_all_patients_total_cost,
-           ROUND(SUM(BASE_ENCOUNTER_COST), 2) AS sum_all_patients_base_cost,
-           ROUND(SUM(TOTAL_CLAIM_COST), 2) AS sum_all_patients_total_cost,
-           ROUND(SUM(BASE_ENCOUNTER_COST) / COUNT(DISTINCT PATIENT), 2) AS all_per_patients_base_cost,
-           ROUND(SUM(TOTAL_CLAIM_COST) / COUNT(DISTINCT PATIENT), 2) AS all_per_patients_total_cost
-    FROM 'encounters.csv'
-),
-not_cr_costs AS (
-    SELECT COUNT(*) AS num_not_cr_encounters,
-           ROUND(AVG(BASE_ENCOUNTER_COST), 2) AS avg_not_cr_base_cost,
-           ROUND(AVG(TOTAL_CLAIM_COST), 2) AS avg_not_cr_total_cost,
-           ROUND(SUM(BASE_ENCOUNTER_COST), 2) AS sum_not_cr_base_cost,
-           ROUND(SUM(TOTAL_CLAIM_COST), 2) AS sum_not_cr_total_cost,
-           ROUND(SUM(BASE_ENCOUNTER_COST) / COUNT(DISTINCT PATIENT), 2) AS not_cr_pp_base_cost,
-           ROUND(SUM(TOTAL_CLAIM_COST) / COUNT(DISTINCT PATIENT), 2) AS not_cr_pp_total_cost
-    FROM 'encounters.csv' AS e
-    WHERE NOT EXISTS (SELECT 1
-                      FROM chronic_recurring_list AS cr
-                      WHERE cr.PATIENT = e.PATIENT)
-)
-
-SELECT *
-FROM cr_costs
-CROSS JOIN all_patients_costs
-CROSS JOIN not_cr_costs;
-
--- CTE rewrite test: week1.sql Q6
--- Result: matches week 1 exactly (same values, column names cleaned for readability)
--- Note: scalar subqueries kept for single denominators (reads more clearly than a CROSS JOIN plus GROUP BY).
-WITH chronic_recurring_list AS (
-    SELECT PATIENT
-    FROM 'conditions.csv'
-    WHERE STOP IS NULL AND DESCRIPTION LIKE '%(disorder)'      -- chronic: any open episode
-
-    UNION
-
-    SELECT PATIENT
-    FROM 'conditions.csv'
-    WHERE STOP IS NOT NULL AND DESCRIPTION LIKE '%(disorder)'  -- recurring: 2+ closed episodes
-    GROUP BY PATIENT, CODE
-    HAVING COUNT(*) > 1
-),
-top_ten_percent AS (
-  SELECT p.Id AS patient
-  FROM 'patients.csv' AS p
-  LEFT JOIN 'encounters.csv' AS e
-    ON p.Id = e.PATIENT
-  GROUP BY p.Id
-  ORDER BY COUNT(e.Id) DESC, p.Id
-  LIMIT 116
-),
-n_top_ten AS (
-    SELECT COUNT(*) AS n_top_ten FROM top_ten_percent
-),
-top_ten_cr_prev AS (
-    SELECT COUNT(DISTINCT PATIENT) AS top_ten_cr_patients,
-           ROUND(COUNT(DISTINCT PATIENT) * 100.0 / (SELECT * FROM n_top_ten),2) AS top_cr_percent
-    FROM chronic_recurring_list AS cr
-    WHERE EXISTS (SELECT 1
-                  FROM top_ten_percent AS ttp
-                  WHERE ttp.patient = cr.PATIENT)
-),
-n_not_top_ten AS (
-    SELECT COUNT(*) AS n_not_top_ten
-    FROM 'patients.csv' AS p
-    WHERE NOT EXISTS (SELECT 1
-                      FROM top_ten_percent AS ttp
-                      WHERE ttp.patient = p.Id)
-),
-not_top_ten_cr_prev AS (
-    SELECT COUNT(DISTINCT PATIENT) AS not_top_ten_cr_patients,
-           ROUND(COUNT(DISTINCT PATIENT) * 100.0 / (SELECT * FROM n_not_top_ten),2) AS not_top_ten_cr_percent
-    FROM chronic_recurring_list as cr
-    WHERE NOT EXISTS (SELECT 1
-                      FROM top_ten_percent AS ttp
-                      WHERE ttp.patient = cr.PATIENT)
-),
-all_cr_prev AS (
-    SELECT (SELECT COUNT(*) FROM 'patients.csv') AS n_all,
-            COUNT(DISTINCT PATIENT) AS all_chronic_or_recurring,
-            ROUND(COUNT(DISTINCT PATIENT) * 100.0 / (SELECT COUNT(*) FROM 'patients.csv'),2) AS all_cr_percent
-    FROM chronic_recurring_list
-)
-
-SELECT *
-FROM n_top_ten
-CROSS JOIN top_ten_cr_prev
-CROSS JOIN n_not_top_ten
-CROSS JOIN not_top_ten_cr_prev
-CROSS JOIN all_cr_prev;
-
--- CTE rewrite test: week1.sql Q8
--- Result: matches week 1 exactly (same values, column names cleaned for readability)
-WITH chronic_recurring_list AS (
-    SELECT PATIENT
-    FROM 'conditions.csv'
-    WHERE STOP IS NULL AND DESCRIPTION LIKE '%(disorder)'      -- chronic: any open episode
-
-    UNION
-
-    SELECT PATIENT
-    FROM 'conditions.csv'
-    WHERE STOP IS NOT NULL AND DESCRIPTION LIKE '%(disorder)'  -- recurring: 2+ closed episodes
-    GROUP BY PATIENT, CODE
-    HAVING COUNT(*) > 1
-),
-not_cr_gender_count AS (
-    SELECT p.GENDER, COUNT(*) AS n_no_cr
-    FROM 'patients.csv' AS p
-    WHERE NOT EXISTS (SELECT 1
-                      FROM chronic_recurring_list AS cr
-                      WHERE cr.PATIENT = p.Id)
-    GROUP BY GENDER
-)
-SELECT p.GENDER,
-       COUNT(*) AS n_patients,
-       gc.n_no_cr,
-       ROUND(gc.n_no_cr * 100.0 / COUNT(*), 2) AS percent_no_cr
-FROM 'patients.csv' AS p
-LEFT JOIN not_cr_gender_count AS gc
-ON p.GENDER = gc.GENDER
-GROUP BY p.GENDER, gc.n_no_cr;
-
--- =====================================================================
--- Plan checks (28–29 Nov): evidence for decisions in ANALYSIS_PLAN.md
+-- Plan checks: evidence for decisions in ANALYSIS_PLAN.md
 -- =====================================================================
 
 -- Start of record check (BIRTHDATE against first encounter):
@@ -258,7 +15,8 @@ GROUP BY p.GENDER, gc.n_no_cr;
 -- Could the data mislead: very likely a Synthea generation rule, not real-world behaviour.
 --   Many patients have no recorded childhood, so BIRTHDATE would add unobserved years.
 -- So what: person-time starts at MIN(encounters.START), not BIRTHDATE.
-SELECT p.Id, MIN(e.START) AS min_encounter, p.BIRTHDATE, MIN(e.START) - p.BIRTHDATE AS diff
+SELECT p.Id, MIN(e.START) AS min_encounter, p.BIRTHDATE,
+       MIN((e.START AT TIME ZONE 'Australia/Melbourne')::DATE) - p.BIRTHDATE AS diff
 FROM 'patients.csv' AS p
 LEFT JOIN 'encounters.csv' AS e
 ON p.Id = e.PATIENT
@@ -276,13 +34,255 @@ DESCRIBE 'payer_transitions.csv';
 SELECT * FROM 'payer_transitions.csv' LIMIT 10;
 
 -- Window check: encounters by class, 8 Nov 2023 – 8 Nov 2026
--- Result: 14,842 encounters; inpatient 129, SNF 41, hospice 18. Rare classes justify a 3-year window.
+-- Result (Melbourne calendar, rerun 13 Dec): 14,842 encounters; inpatient 129, SNF 41, hospice 18. Rare
+--   classes justify a 3-year window.
 SELECT ENCOUNTERCLASS, COUNT(*) AS n_encounters
 FROM 'encounters.csv'
-WHERE START >= TIMESTAMP '2023-11-08' AND START < TIMESTAMP '2026-11-09'
+WHERE (START AT TIME ZONE 'Australia/Melbourne')::DATE >= DATE '2023-11-08'
+  AND (START AT TIME ZONE 'Australia/Melbourne')::DATE < DATE '2026-11-09'
 GROUP BY ENCOUNTERCLASS
 ORDER BY n_encounters DESC;
 
+-- =====================================================================
+-- Prerequisite checks: what the cohort and outcome rules rely on (see ANALYSIS_PLAN.md)
+-- Each check states its rule, what it found, its share of the outcome where relevant, and the plan
+-- decision it led to. General data-quality checks on the dataset are in dq_checks.sql.
+-- =====================================================================
+
+-- P1. Long-term codes: do they close, how soon, and when?
+-- Why: the long-term cohort rule depends on STOP (whether a condition is active in the lookback).
+-- Scope: 21 long-term codes: the 16 chronic codes, the 4 long-term "acute" codes (loss of teeth, seizure
+--   disorder, epilepsy, recurrent UTI; DQ09) and chronic hepatitis B.
+-- Predict: the 4 long-term acute codes and chronic hepatitis B have no closed episodes (DQ09 confirms the
+--   acute ones). Most chronic codes rarely or never close. Closures are most likely for unstable angina,
+--   asthma (childhood asthma can remit), hypertension, and the diabetes complication codes that can improve
+--   with treatment (microalbuminuria, proteinuria); type 2 diabetes itself shouldn't close.
+-- Result: 21 codes. Only childhood asthma (233678006) has closed episodes: 13 of 30 (4 closed before the
+--   lookback, 5 during it, 4 after the index date), after 5,225-6,136 days (about 14-17 years). Every other
+--   code has 0 closed episodes.
+-- So what: the choice of long-term rule only matters for childhood asthma episodes closed during the
+--   lookback (5). P2 looks at what happens to those patients.
+WITH code_desc_aihw_cond AS (
+SELECT DISTINCT CODE,
+       DESCRIPTION,
+       CASE WHEN CODE = 61977001 THEN 'hepatitis B'
+            WHEN CODE IN (128613002,84757009) THEN 'convulsions and epilepsy'
+            WHEN CODE IN (66383009,18718003,109570002,427898007,37320007) THEN 'dental conditions'
+            WHEN CODE IN (195662009,43878008,65363002) THEN 'ear, nose and throat infections'
+            WHEN CODE = 198992004 THEN 'eclampsia'
+            WHEN CODE IN (197927001,45816000,68566005) THEN 'urinary tract infections (including kidney infections)'
+            WHEN CODE = 4557003 THEN 'angina'
+            WHEN CODE IN (195967001,233678006) THEN 'asthma'
+            WHEN CODE IN (87433001,185086009) THEN 'chronic obstructive pulmonary disease (COPD)'
+            WHEN CODE IN (88805009,84114007) THEN 'congestive cardiac failure'
+            WHEN CODE IN (44054006,127013003,90781000119102,157141000119108,1551000119108,368581000119106,60951000119105) THEN 'diabetes complications'
+            WHEN CODE = 59621000 THEN 'hypertension'
+            WHEN CODE = 79619009 THEN 'rheumatic heart diseases'
+        END AS aihw_condition
+FROM 'conditions.csv'
+  ),
+aihw_pph_snomed_map AS (
+SELECT CODE,
+       DESCRIPTION,
+       aihw_condition,
+       CASE WHEN aihw_condition = 'hepatitis B' THEN 'vaccine-preventable'
+            WHEN aihw_condition IN ('convulsions and epilepsy', 'dental conditions', 'ear, nose and throat infections',
+                                    'eclampsia', 'urinary tract infections (including kidney infections)') THEN 'acute'
+            WHEN aihw_condition IN ('angina', 'asthma', 'chronic obstructive pulmonary disease (COPD)', 'congestive cardiac failure',
+                                    'diabetes complications', 'hypertension', 'rheumatic heart diseases') THEN 'chronic'
+        END AS aihw_pph_category
+FROM code_desc_aihw_cond
+WHERE aihw_condition IS NOT NULL
+),
+long_term_episodes AS (
+SELECT c.CODE, c.DESCRIPTION, a.aihw_condition, a.aihw_pph_category,
+       CASE WHEN c.STOP IS NULL THEN 1 END AS open_flag,
+       CASE WHEN c.STOP IS NOT NULL THEN c.STOP-c.START END AS closed_duration, 
+       CASE WHEN c.STOP IS NOT NULL AND c.STOP < DATE '2020-11-08' THEN 1 END closed_pre_lookback,
+       CASE WHEN c.STOP IS NOT NULL AND c.STOP >= DATE '2020-11-08' AND c.STOP < DATE '2023-11-08' THEN 1 END closed_in_lookback
+FROM 'conditions.csv' AS c
+INNER JOIN aihw_pph_snomed_map AS a -- INNER: only mapped long-term codes are tested
+ON c.CODE = a.CODE AND (a.aihw_pph_category = 'chronic' OR c.CODE IN (61977001,37320007,128613002,84757009,197927001))
+)
+
+SELECT CODE, DESCRIPTION, aihw_condition, aihw_pph_category, COUNT(*) AS n_records,
+       COUNT(open_flag) AS count_open,
+       COUNT(closed_duration) AS count_closed,
+       COUNT(closed_pre_lookback) AS count_closed_pre_lookback,
+       COUNT(closed_in_lookback) AS count_closed_in_lookback,
+       MIN(closed_duration) AS min_closed,
+       MEDIAN(closed_duration) AS med_closed,
+       ROUND(AVG(closed_duration),1) AS avg_closed,
+       MAX(closed_duration) AS max_closed
+FROM long_term_episodes
+GROUP BY CODE, DESCRIPTION, aihw_condition, aihw_pph_category
+ORDER BY count_closed DESC;
+
+
+-- P2. Childhood asthma: remission or a change of code?
+-- Hypotheses: (a) transition: childhood asthma is closed at about adulthood and adult asthma (195967001)
+--   opened; (b) remission: no adult asthma record follows.
+-- Result: 13 closed episodes, all closed at age 19.0-20.2 (a tight cluster, likely a generator rule).
+--   10 of the 13 patients have an adult asthma record starting 19-363 days later: a coding transition.
+--   3 have no adult record (possible remission).
+-- So what: of the 5 episodes closed during the lookback, the rule choice changes the cohort for 2 patients:
+--   one whose adult record only starts after the index date (a coding gap; "active at the index date only"
+--   would drop them) and one with no adult record (possible remission).
+-- Decision: long-term codes qualify if active at any point in the lookback (ANALYSIS_PLAN.md).
+WITH adult_asthma AS (
+SELECT PATIENT, MIN(START) AS adult_asthma_start
+FROM 'conditions.csv'
+WHERE CODE = 195967001
+GROUP BY PATIENT
+)
+
+SELECT c.PATIENT, p.BIRTHDATE, c.START AS child_asthma_start, c.STOP AS child_asthma_stop,
+       ROUND((c.STOP - p.BIRTHDATE) / 365.25, 1) AS age_at_stop,
+       a.adult_asthma_start,
+       a.adult_asthma_start - c.STOP AS days_to_adult_asthma
+FROM 'conditions.csv' AS c
+-- LEFT: patients only supplies BIRTHDATE (enrichment)
+LEFT JOIN 'patients.csv' AS p
+  ON c.PATIENT = p.Id
+-- LEFT: keep episodes with no adult asthma record (possible remission)
+LEFT JOIN adult_asthma AS a
+  ON c.PATIENT = a.PATIENT
+WHERE c.CODE = 233678006 AND c.STOP IS NOT NULL
+ORDER BY c.STOP;      
+
+-- P3. Encounters after the patient's death
+-- Rule: an encounter starts on or before the patient's DEATHDATE (the same day passes). START is compared on
+--   the Melbourne calendar, the calendar DEATHDATE uses (see P4).
+-- Result: 148 encounters, one per patient, all Death Certification (wellness, $211.38), 1-14 days after
+--   death; $31,284.24 in total. Same-day encounters (which pass) are 23: mostly emergency visits, plus 6
+--   certifications, a hospice admission and an inpatient admission: real end-of-life care.
+-- Impact: 11 in the window ($2,325.18), about 0.006% of the window's claim cost ($40,947,586.18).
+-- Likely cause: a generator rule that adds an administrative certification encounter after death.
+-- Decision: the outcome stops at DEATHDATE, so cost and person-time cover the same period (ANALYSIS_PLAN.md).
+
+-- Failing rows: encounters starting after DEATHDATE
+WITH deceased_pt_enc AS (
+SELECT e.PATIENT, e.Id, (e.START AT TIME ZONE 'Australia/Melbourne')::DATE AS start_date, p.DEATHDATE,
+       e.ENCOUNTERCLASS, e.DESCRIPTION, e.TOTAL_CLAIM_COST
+FROM 'encounters.csv' AS e
+-- INNER: only deceased patients can have encounters after death
+INNER JOIN 'patients.csv' AS p
+ON e.PATIENT = p.Id
+WHERE p.DEATHDATE IS NOT NULL
+)
+
+SELECT PATIENT, Id, start_date, DEATHDATE, start_date - DEATHDATE AS days_after_death,
+       ENCOUNTERCLASS, DESCRIPTION, TOTAL_CLAIM_COST
+FROM deceased_pt_enc
+WHERE start_date - DEATHDATE > 0
+ORDER BY days_after_death DESC, PATIENT;
+
+-- Investigation: same-day encounters (day 0 passes the rule; shows what end-of-life care looks like)
+WITH deceased_pt_enc AS (
+SELECT e.PATIENT, e.Id, (e.START AT TIME ZONE 'Australia/Melbourne')::DATE AS start_date, p.DEATHDATE,
+       e.ENCOUNTERCLASS, e.DESCRIPTION, e.TOTAL_CLAIM_COST
+FROM 'encounters.csv' AS e
+-- INNER: only deceased patients
+INNER JOIN 'patients.csv' AS p
+ON e.PATIENT = p.Id
+WHERE p.DEATHDATE IS NOT NULL
+)
+
+SELECT PATIENT, Id, start_date, DEATHDATE, ENCOUNTERCLASS, DESCRIPTION, TOTAL_CLAIM_COST
+FROM deceased_pt_enc
+WHERE start_date = DEATHDATE
+ORDER BY ENCOUNTERCLASS, PATIENT;
+
+-- Impact: per patient, with the grand total (window over the grouped rows); window encounters only
+WITH deceased_pt_enc AS (
+SELECT e.PATIENT, e.Id, (e.START AT TIME ZONE 'Australia/Melbourne')::DATE AS start_date, p.DEATHDATE,
+       e.ENCOUNTERCLASS, e.DESCRIPTION, e.TOTAL_CLAIM_COST
+FROM 'encounters.csv' AS e
+-- INNER: only deceased patients
+INNER JOIN 'patients.csv' AS p
+ON e.PATIENT = p.Id
+WHERE p.DEATHDATE IS NOT NULL
+)
+
+SELECT PATIENT, COUNT(*) AS n_records,
+       ROUND(SUM(TOTAL_CLAIM_COST), 2) AS total_claim_cost_sum,
+       ROUND(SUM(SUM(TOTAL_CLAIM_COST)) OVER (), 2) AS total_claim_impact
+FROM deceased_pt_enc
+WHERE start_date - DEATHDATE > 0
+  AND start_date >= DATE '2023-11-08' AND start_date < DATE '2026-11-09'
+GROUP BY PATIENT
+ORDER BY n_records DESC, PATIENT;
+
+-- Denominator: total claim cost of encounters in the window
+SELECT ROUND(SUM(TOTAL_CLAIM_COST), 2) AS window_total_claim
+FROM 'encounters.csv'
+WHERE (START AT TIME ZONE 'Australia/Melbourne')::DATE >= DATE '2023-11-08'
+  AND (START AT TIME ZONE 'Australia/Melbourne')::DATE < DATE '2026-11-09';
+
+-- P4. Encounters and conditions dated before the patient's birth
+-- Rule: nothing is dated before the patient's BIRTHDATE.
+-- Predict: no rows.
+-- Finding: on the UTC calendar, 55 encounters looked 1 day before birth, all "Well child visit", never more
+--   than 1 day. Every one started at 13:00-23:00 UTC; every same-day birth encounter started at 01:00-13:00
+--   UTC. The split sits at Melbourne midnight, including daylight saving (the 13:00 UTC rows split by season).
+--   So BIRTHDATE is a plain date on the Melbourne calendar (the data was generated on a machine set to
+--   Melbourne time), while START is a UTC timestamp.
+-- Result: on the Melbourne calendar, 0 encounters and 0 conditions are dated before birth. Pass.
+-- Likely cause: a time zone convention mismatch between two fields, not a data error.
+-- Decision: timestamps are compared with plain dates on the Melbourne calendar (ANALYSIS_PLAN.md).
+
+-- Investigation: the UTC calendar view, with the UTC hour (shows the split at Melbourne midnight)
+SELECT e.PATIENT, e.Id, (e.START AT TIME ZONE 'UTC')::DATE AS start_date_utc,
+       EXTRACT(HOUR FROM e.START AT TIME ZONE 'UTC') AS start_hour_utc, p.BIRTHDATE,
+       p.BIRTHDATE - (e.START AT TIME ZONE 'UTC')::DATE AS days_before_birth,
+       e.DESCRIPTION
+FROM 'encounters.csv' AS e
+-- INNER: every encounter has a patient (DQ01)
+INNER JOIN 'patients.csv' AS p
+ON e.PATIENT = p.Id
+WHERE p.BIRTHDATE - (e.START AT TIME ZONE 'UTC')::DATE >= 0
+ORDER BY days_before_birth DESC, start_hour_utc;
+
+-- Encounters (START is a timestamp: converted to the Melbourne calendar once, in the CTE)
+WITH pt_enc AS (
+SELECT e.PATIENT, e.Id, (e.START AT TIME ZONE 'Australia/Melbourne')::DATE AS start_date, p.BIRTHDATE,
+       e.ENCOUNTERCLASS, e.DESCRIPTION, e.TOTAL_CLAIM_COST
+FROM 'encounters.csv' AS e
+-- INNER: every encounter has a patient (DQ01)
+INNER JOIN 'patients.csv' AS p
+ON e.PATIENT = p.Id
+)
+
+SELECT PATIENT, Id, start_date, BIRTHDATE, BIRTHDATE - start_date AS days_before_birth,
+       ENCOUNTERCLASS, DESCRIPTION, TOTAL_CLAIM_COST
+FROM pt_enc
+WHERE start_date < BIRTHDATE
+ORDER BY days_before_birth DESC, PATIENT;
+
+-- Conditions (START is already a plain DATE: compared directly, no conversion)
+SELECT c.PATIENT, c.CODE, c.DESCRIPTION, c.START, p.BIRTHDATE,
+       p.BIRTHDATE - c.START AS days_before_birth
+FROM 'conditions.csv' AS c
+-- INNER: every condition has a patient
+INNER JOIN 'patients.csv' AS p
+ON c.PATIENT = p.Id
+WHERE c.START < p.BIRTHDATE
+ORDER BY days_before_birth DESC;
+
+-- P5. Completeness of the grouping columns (BIRTHDATE, GENDER, COUNTY)
+-- Why: age bands, the asthma age rule and the demographic splits depend on them.
+-- Result: 0, 0, 0. Pass.
+SELECT SUM(CASE WHEN GENDER IS NULL OR TRIM(GENDER) = '' THEN 1 ELSE 0 END) AS missing_gender,
+       SUM(CASE WHEN BIRTHDATE IS NULL THEN 1 ELSE 0 END) AS missing_birthdate,   -- DATE column: NULL only (can't be blank)
+       SUM(CASE WHEN COUNTY IS NULL OR TRIM(COUNTY) = '' THEN 1 ELSE 0 END) AS missing_county
+FROM 'patients.csv';
+
+
+-- P6. Eligibility and short lookback (to do)
+-- Q?: patients with zero or negative person-time in the window (e.g. died before the index date, or first
+--     encounter after the window).
+-- Q?: patients whose first encounter is after the lookback start (no or partial lookback); sets the
+--     lookback requirement in ANALYSIS_PLAN.md.
 
 -- =====================================================================
 -- Analysis (ANALYSIS_PLAN.md)
@@ -520,8 +520,10 @@ ORDER BY aihw_pph_category, aihw_condition;
 -- Check:
 
 -- Q1c. Which eligible patients are in the preventable cohort at the index date?
--- Tables: patients, conditions | Technique: CTE, EXISTS
--- Note: asthma counts only for patients aged 4+ at the index date (AIHW age rule; see Q1a).
+-- Tables: patients, conditions, encounters | Technique: CTE, EXISTS
+-- Rules (ANALYSIS_PLAN.md): codes that resolve qualify by START in the lookback (candidate rules A-C, chosen
+--   at Q1d); long-term codes qualify if active at any point in the lookback (P1, P2); asthma counts only for
+--   patients aged 4+ at the index date (AIHW age rule; see Q1a).
 -- Check:
 
 -- Q1d. How big is each cohort (size rule), and what is its age band, gender and county make-up?
@@ -531,7 +533,8 @@ ORDER BY aihw_pph_category, aihw_condition;
 -- Could the data mislead:
 -- So what:
 
--- Q2a. What is the cost per PY in each cohort (median, IQR, mean)?
+-- Q2a. What is the cost per PY in each cohort (pooled rate primary; median and IQR of per-patient rates,
+--      patients with at least 0.25 PY, secondary)?
 -- Tables: patients, encounters + Q1 CTEs | Technique: CASE + GROUP BY + ROLLUP, MEDIAN, QUANTILE_CONT
 -- Biggest:
 -- Compared with:
@@ -540,6 +543,14 @@ ORDER BY aihw_pph_category, aihw_condition;
 
 -- Q2b. How much of the cost gap comes from frequency (encounters per PY) and how much from price (cost per encounter)?
 -- Tables: as Q2a | Technique: derived columns
+-- Biggest:
+-- Compared with:
+-- Could the data mislead:
+-- So what:
+
+-- Q2c. Crossover: how many not-preventable patients gain a mapped condition in the window, and what share
+--      of that cohort's cost do they carry? (Sensitivity check; cohorts stay as assigned.)
+-- Tables: patients, conditions, encounters + Q1 CTEs | Technique: EXISTS, date filters
 -- Biggest:
 -- Compared with:
 -- Could the data mislead:
@@ -585,7 +596,7 @@ ORDER BY aihw_pph_category, aihw_condition;
 -- Parked
 -- =====================================================================
 -- Q?: emergency rate by gender (is the gap meaningful?)
--- Q?: ROLLUP for the week 1 Q2/Q9 rewrite
+-- Q?: ROLLUP for the exploration Q2/Q9 rewrite
 -- Q?: sensitivity check with an all-available lookback
 -- Q?: formal SNOMED -> ICD-10 mapping
 -- Q?: inferential tests (Python)
@@ -595,6 +606,6 @@ ORDER BY aihw_pph_category, aihw_condition;
 -- Q?: overlap of dental filling findings with caries disorders
 -- Q?: encounter-level view: share of the preventable cohort's window cost where REASONCODE is a mapped
 --     PPH code (closest to AIHW principal diagnosis; ~35% of encounters have no reason). Compare with
---     the cohort excess. Cap 40 min; after Gate 1.
--- Q?: save the Q1a map as a view once CREATE is covered (SQLBolt 13-18), instead of repeating the CTE.
--- DQ candidate (week 3 pack): reason codes with no matching condition (2 disorder codes; see self-test).
+--     the cohort excess.
+-- Q?: save the Q1a map as a view instead of repeating the CTE (used in Q1a and P1).
+-- Q?: DQ candidate: reason codes with no matching condition (2 disorder codes found in an earlier check).

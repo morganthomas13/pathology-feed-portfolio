@@ -1,7 +1,7 @@
 -- Data-quality checks: Synthea data
 -- Built from findings in 00_profile.sql.
 
--- ===== Priority checks (profiling for the week1.sql analysis) =====
+-- ===== Priority checks (profiling for the first exploration, 01_exploration.sql) =====
 
 -- Check: each encounter CODE has exactly one DESCRIPTION (and the reverse)
 -- Why: the cost and service-type questions group by CODE or DESCRIPTION
@@ -240,16 +240,17 @@ ORDER BY PATIENT, ENCOUNTER, DATE, CODE;
 --          among the observations with no encounter.
 -- Result: 0 rows; matched prediction. Pass.
 -- Likely cause: none (pass). Synthea generates records forwards from birth.
--- Assumption: DATE is TIMESTAMPTZ, stored in UTC. Birth dates are compared on the UTC calendar day, so the
+-- Assumption: DATE is TIMESTAMPTZ, stored in UTC; BIRTHDATE is a plain date on the Melbourne calendar
+--   (evidence: P4 in 02_analysis.sql). DATE is converted to the Melbourne calendar before comparing, so the
 --   result doesn't depend on the session time zone.
 
 -- INNER: an observation with no patient can't be tested here; orphans are checked separately
 SELECT o.PATIENT, p.BIRTHDATE, o.DATE, o.ENCOUNTER, o.CODE,
-       (o.DATE AT TIME ZONE 'UTC')::DATE - p.BIRTHDATE AS date_diff
+       (o.DATE AT TIME ZONE 'Australia/Melbourne')::DATE - p.BIRTHDATE AS date_diff
 FROM 'observations.csv' AS o
 INNER JOIN 'patients.csv' AS p
 ON o.PATIENT = p.Id
-WHERE (o.DATE AT TIME ZONE 'UTC')::DATE < p.BIRTHDATE;
+WHERE (o.DATE AT TIME ZONE 'Australia/Melbourne')::DATE < p.BIRTHDATE;
 
 
 -- DQ05: Numeric results with no units
@@ -397,7 +398,7 @@ WHERE SSN LIKE '999%';
 -- Rule: an episode of an acute code that is expected to resolve shouldn't last longer than a clinically
 --   plausible duration for that code, whether closed or still open. Severity: warning (unusual, not
 --   impossible); flagged episodes are for review, not removal.
--- Acute definition used: the 14 acute codes in the AIHW map (week2.sql), reused as CTEs below.
+-- Acute definition used: the 14 acute codes in the AIHW map (02_analysis.sql), reused as CTEs below.
 -- Design: open duration runs from START to DEATHDATE for deceased patients and to the data end date
 --   (8 Nov 2026) for living patients. Open durations are time so far (a lower bound), so they are
 --   tested against the thresholds, not used to set them.
@@ -631,7 +632,7 @@ ORDER BY n_records DESC;
 
 -- Check: thresholds held in a VALUES CTE, joined to conditions, then flagged and filtered
 -- Not tested: gingival disease, primary dental caries, infection of tooth (close in 0-1 days); loss of
---   teeth, seizure disorder, epilepsy, recurrent UTI (long-term; tested for closure separately)
+--   teeth, seizure disorder, epilepsy, recurrent UTI (long-term; closure check: P1 in 02_analysis.sql)
 WITH duration_ranges (code, threshold_days) AS (
     VALUES
         (195662009,  30),   -- Acute viral pharyngitis: NICE NG84 (about 1 week)
@@ -662,12 +663,12 @@ FROM threshold_warn
 WHERE warn_flag IS NOT NULL
 ORDER BY PATIENT, ENCOUNTER, START, CODE;
 
-
 -- DQ10: STOP before START (conditions and encounters)
 -- Rule: STOP is on or after START in conditions and in encounters. Equal START and STOP passes
 --   (an instant or very short encounter or episode).
--- Why conditions first: condition dates drive the cohort flags (active at the index date, started in
---   the lookback) and DQ09's episode durations; a STOP before START would give a negative duration.
+-- Why conditions first: condition dates drive the cohort rules (codes that resolve: START in the
+--   lookback; long-term codes: active at any point in the lookback) and DQ09's episode durations; a STOP
+--   before START would give a negative duration.
 -- NULLs: a comparison with NULL is neither true nor false, so rows with a NULL STOP or START never
 --   appear in this check. Counted separately (query below):
 --   conditions NULL STOP: 10,416 (26.0% of 40,041) (open episodes, by design; acute codes tested in DQ09)
@@ -700,11 +701,7 @@ SELECT (SELECT COUNT(*) FROM 'conditions.csv' WHERE STOP IS NULL)  AS conditions
 -- ===== Parked candidates =====
 -- patients: ZIP 00000 with NULL FIPS (possible placeholder data)
 -- patients: oldest patients (born 1915) with no DEATHDATE
--- patients: completeness of BIRTHDATE, GENDER and COUNTY (used for age bands and grouping)
--- encounters: encounters dated before the patient's BIRTHDATE
--- encounters: encounters dated after the patient's DEATHDATE (cost with no person-time behind it)
 -- encounters: encounter duration implausibly long
--- conditions: conditions starting before the patient's BIRTHDATE
 -- conditions and encounters: condition START and STOP aligned with the recording encounter's dates
 -- observations: observations with no ENCOUNTER (found: 31,911); same rows as those with no CATEGORY?
 -- observations: observation DATE outside its encounter's START and STOP
@@ -714,5 +711,7 @@ SELECT (SELECT COUNT(*) FROM 'conditions.csv' WHERE STOP IS NULL)  AS conditions
 -- observations: VALUE consistent with TYPE; n_not_numeric = 0 for all numeric codes (one direction checked)
 -- Types: FIPS read as BIGINT (should be text). CODE and REASONCODE in encounters and conditions read as BIGINT
 -- (low risk; SNOMED IDs never start with 0). Fix types at load.
--- conditions: long-term codes with a STOP (closure; which chronic codes can genuinely remit)
--- patients: eligibility and person-time (patients with zero or negative person-time in the window)
+
+-- Moved to 02_analysis.sql as prerequisite checks (they test what the analysis relies on):
+--   long-term closure (P1, P2), encounters after death (P3), encounters and conditions before birth (P4),
+--   completeness of BIRTHDATE, GENDER and COUNTY (P5), eligibility and person-time (P6, to do).

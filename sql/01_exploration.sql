@@ -1,20 +1,24 @@
--- Week 1: analysis questions on Synthea data
+-- First exploration: analysis questions on Synthea data
 -- Overarching question: A population health manager wants to know which chronic or recurring
 -- conditions, and which patient groups, drive the most encounters and cost, so they can decide where
 -- prevention could reduce that cost.
 -- Approach: identify the heaviest users (with the exposure-time limitation stated), compare their cost fairly,
 -- find which chronic or recurring conditions they carry, then see who else has those conditions and what it costs.
---
+
+-- Status: first exploration. It surfaced the limits noted below (lifetime counts, a definition too broad
+--   to separate groups), which ANALYSIS_PLAN.md addresses with fixed cohorts, an index date and person-time.
+--   Answers here are exploratory, not final.
+
 -- Assumptions:
 -- - "Preventable" is approximated as chronic (an open episode, no STOP date) or recurring (two or more closed
 --   episodes of the same disorder; see below), inspired by AIHW's potentially preventable hospitalisations.
---   A proper mapping to the AIHW condition list is out of scope for Week 1.
--- - Demographics means gender and county (age needs date arithmetic, so it's covered in Week 2).
+--   A proper mapping to the AIHW condition list was out of scope here; it's done in 02_analysis.sql (Q1a).
+-- - Demographics means gender and county (age needs date arithmetic; age bands are part of the analysis plan).
 -- - Cost: BASE_ENCOUNTER_COST is fixed per ENCOUNTERCLASS and CODE pair (see dq_checks.sql) and only ranges
 --   from $75 to $146.18: named visit and admission codes sit in the top tier, generic encounter codes in the
 --   bottom tier. Inpatient admissions cost the same as emergency visits, so base cost doesn't reflect real-world
 --   acuity or length of stay, and volume dominates any total. TOTAL_CLAIM_COST varies by visit and likely adds
---   medications and procedures. Q2, Q3, Q9 and Q10 show both measures; Week 2 chooses which to carry forward.
+--   medications and procedures. Q2, Q3, Q9 and Q10 show both measures; the analysis plan uses TOTAL_CLAIM_COST (Q10 shows why).
 -- - Encounter cost can't be split between the conditions recorded at an encounter. Q3 therefore shows the
 --   cost of encounters where each condition appears (associated, not attributed): an encounter counts
 --   towards every condition it records, so condition totals overlap and don't add up to total cost.
@@ -22,37 +26,34 @@
 -- - "Condition" means SNOMED disorders only (DESCRIPTION LIKE '%(disorder)'), from Q3 onwards. This excludes
 --   social determinants, admin flags and history items recorded as findings or situations, and lines up with
 --   the AIHW list (all disorders). It also drops clinical risk factors such as prediabetes and obesity, and a
---   few untagged rows (e.g. Gout); refining the list is a candidate for Week 2 (CASE).
+--   few untagged rows (e.g. Gout). The analysis plan replaces this filter with an AIHW-mapped code list.
 -- - Recurring means two or more closed episodes (with a STOP date) of the same disorder for a patient. An open
 --   episode counts towards chronic only, so a patient with one closed and one open episode is chronic, not
 --   recurring. Chronic and recurring stay separate until they're combined at patient level (Q6 to Q9).
 -- - conditions.ENCOUNTER is the encounter where a condition was recorded (diagnosis, or the start of a new
 --   episode), not every visit where it was managed. Checked: hypertension has 234 rows for 234 patients.
 --   So Q3 covers recording encounters only and undercounts chronic conditions; Q9 works at patient level.
---   Follow-up visits may link through encounters.REASONCODE (candidate).
+--   Follow-up visits may link through encounters.REASONCODE (see Follow-up questions).
 -- - Joins: the base table comes first, and enrichment joins are LEFT JOINs even where profiling found no
 --   orphans, so rows never drop if the data changes. Joins that are meant to filter are written as INNER JOIN.
---
+
 -- Limitation: "frequent visitors" is ranked by lifetime encounter count. Synthea records whole lives, so older
 -- or deceased patients have had longer to accumulate encounters; the top 10% may be older or sicker rather
--- than visiting more often. Week 2 re-ranks by encounters per year of record.
+-- than visiting more often. The analysis plan replaces lifetime counts with cost per person-year in a fixed window.
 
 -- ===== Baseline: who and what drives activity =====
 
 -- Q1. Which patients have the most encounters, and what are their gender and county?
--- Tables: patients, encounters | Technique: join, GROUP BY, CTE with subquery for percentages
+-- Tables: patients, encounters | Method: join, GROUP BY, CTE with subquery for percentages
 -- Assumption: "most encounters" = top 10% of patients (116 of 1,159), chosen to cover the steep part of the skew.
 -- Answer: Encounter volume is right-skewed: the top ~40 patients have 250-720 encounters each, the next ~50 have 100-250.
 --   County: the top 10% come from 13 of the 14 counties, broadly in line with where patients live. The exception is
---   Barnstable: 5.95% of all patients but 12.07% of frequent visitors, about twice its share. The six counties with the most
---   frequent visitors hold 73% of them: Middlesex (18, 15.52%), Worcester (17, 14.66%), Suffolk (15, 12.93%),
---   Barnstable (14, 12.07%), Plymouth (11, 9.48%) and Essex (10, 8.62%).
+--   Barnstable: 5.95% of all patients but 12.07% of frequent visitors, about twice its share.
 --   Gender: 54% female (63), 46% male (53), against 50.13% female (581), 49.87% male (578) across all patients.
 --   A difference of about 5 patients out of 116 is within normal variation, so gender isn't a meaningful factor here.
 --   Deceased: 37.93% of frequent visitors (44 of 116) have a DEATHDATE, against 13.72% (159 of 1,159) of all
---   patients. This supports the exposure-time limitation; Week 2 re-ranks by encounters per year of record.
---   Tie at the cut-off: patients 116-118 have the same count. Ties are broken by Id, so the same two are included
---   every time. The effect on the results is negligible.
+--   patients. This supports the exposure-time limitation, which the analysis plan addresses with person-time.
+--   Ties at the cut-off (patients 116-118) are broken by Id, so the selection is repeatable.
 
 -- All patients by encounter count
 SELECT p.Id AS patient, GENDER, COUNTY, COUNT(e.Id) AS encounters
@@ -128,7 +129,7 @@ FROM  'patients.csv';
 
 -- Q2. How does frequent visitors' (the top 10%) average cost per encounter compare with all patients and with
 --     the other 90%?
--- Tables: patients, encounters | Technique: top-10% CTE plus IN and NOT IN, scalar subqueries for the other
+-- Tables: patients, encounters | Method: top-10% CTE plus IN and NOT IN, scalar subqueries for the other
 --   averages. Base and total claim cost.
 -- Answer: Frequent visitors account for 41.97% of encounters (28,252 of 67,321) but cost less per encounter on
 --   both measures.
@@ -136,11 +137,11 @@ FROM  'patients.csv';
 --   class and CODE, so this reflects a cheaper mix of encounter types, not lighter visits.
 --   Total claim cost: $2,141.00 against $3,083.89 for the other 90% (31% lower) and $2,688.19 overall. Claim costs
 --   are heavily skewed (see dq_checks.sql), so a few large claims among the other 90% could drive part of this
---   gap; medians are a Week 2 check.
+--   gap; the analysis plan reports medians alongside means.
 --   Caveats: against all encounters the gap looks smaller because frequent visitors' own encounters pull the
 --   average down. Exposure-time limitation applies (see top).
--- Notes: NOT IN is safe here because the list comes from a primary key. Rewrite with CASE in Week 2.
--- Q?: Why is their mix cheaper? See candidate "encounter classes for frequent visitors".
+-- Notes: NOT IN is safe here because the list comes from a primary key.
+-- Q?: Why is their mix cheaper? (See Follow-up questions.)
 
 -- Average cost: top 10% frequent visitors, all patients, and patients who aren't in the top 10%
 WITH top_ten_percent AS (
@@ -166,7 +167,7 @@ FROM 'encounters.csv'
 WHERE PATIENT IN (SELECT patient FROM top_ten_percent);
 
 -- Q3. Which conditions are linked to the most encounters, and what is the total cost of the encounters where they appear?
--- Tables: conditions, encounters | Technique: join. Ranked by encounter count; base and total claim cost shown as
+-- Tables: conditions, encounters | Method: join. Ranked by encounter count; base and total claim cost shown as
 --   total and average cost of encounters with the condition (associated, not attributed; see Assumptions).
 --   Disorders only.
 -- Answer: By encounter count, dental and respiratory infections lead: gingivitis (2,990), viral sinusitis (1,159),
@@ -182,7 +183,7 @@ WHERE PATIENT IN (SELECT patient FROM top_ten_percent);
 --   recorded once, at diagnosis. The largest claim ($234,387) is one encounter recorded against three conditions,
 --   which shows why condition totals overlap. Dental conditions are also the most common AIHW potentially
 --   preventable hospitalisation.
--- Answered 17 Nov: $146.18 is the top price for emergency and inpatient encounters (see dq_checks.sql).
+-- Note: $146.18 is the top base price, shared by emergency and inpatient encounters (see dq_checks.sql).
 
 SELECT c.CODE,
        c.DESCRIPTION,
@@ -202,7 +203,7 @@ ORDER BY num_enc DESC, total_enc_claim_with_disorder DESC;
 -- ===== The preventable group =====
 
 -- Q4. Which conditions are most often ongoing (no STOP date)?
--- Tables: conditions | Technique: WHERE, GROUP BY, COUNT(DISTINCT) patients
+-- Tables: conditions | Method: WHERE, GROUP BY, COUNT(DISTINCT) patients
 -- Answer: Ongoing disorders are led by a cardiometabolic cluster: essential hypertension (234 patients, 20.19%),
 --   ischemic heart disease (186, 16.05%), metabolic syndrome (158, 13.63%), hyperlipidemia (120, 10.35%), and
 --   type 2 diabetes with its kidney complications (diabetic kidney disorder 100, microalbuminuria 80, type 2
@@ -213,7 +214,7 @@ ORDER BY num_enc DESC, total_enc_claim_with_disorder DESC;
 --   full-time employment 600).
 --   Caveat: some acute disorders have no STOP (all 26 sepsis records, acute MI 46, septic shock 9, pneumonia 8).
 --   These likely ended at death or were open on the reference date, so "no STOP" isn't always chronic.
--- Q?: Do acute disorders with no STOP belong to deceased patients? (Week 2: compare with DEATHDATE.)
+-- Q?: Do acute disorders with no STOP belong to deceased patients? (DQ09 covers this for the AIHW acute codes.)
 
 -- Unfiltered, for comparison: admin and social findings lead
 SELECT CODE, DESCRIPTION, COUNT(*) AS n
@@ -232,7 +233,7 @@ GROUP BY CODE, DESCRIPTION
 ORDER BY patients DESC;
 
 -- Q5. Which conditions most often recur for the same patient?
--- Tables: conditions | Technique: CTE with GROUP BY and HAVING (clearer than a subquery in FROM here)
+-- Tables: conditions | Method: CTE with GROUP BY and HAVING (clearer than a subquery in FROM here)
 -- Approach: count closed episodes of each disorder per patient, keep those with more than one, then roll up by
 --   condition: patients affected, share of all patients, episodes recorded and episodes per affected patient.
 -- Answer: Gingivitis recurs far more than any other disorder: 682 patients (58.84%) have had more than one closed
@@ -271,7 +272,7 @@ ORDER BY n_patients DESC;
 -- ===== Who has them =====
 
 -- Q6. Are frequent visitors (the top 10%) more likely than all patients to have a chronic or recurring condition?
--- Tables: patients, encounters, conditions | Technique: CTE with UNION; IN and NOT IN against the top-10% CTE;
+-- Tables: patients, encounters, conditions | Method: CTE with UNION; IN and NOT IN against the top-10% CTE;
 --   scalar subqueries for group sizes
 -- Approach: build one list of patients with at least one chronic or recurring disorder (UNION of the two
 --   definitions, duplicates removed), then compare the share of the top 10%, the other 90% and all patients who
@@ -279,11 +280,11 @@ ORDER BY n_patients DESC;
 -- Answer: Almost every frequent visitor has a chronic or recurring disorder: 99.14% (115 of 116), against 88.30%
 --   of the other 90% (921 of 1,043) and 89.39% of all patients (1,036 of 1,159). The groups reconcile
 --   (115 + 921 = 1,036). The 11-point gap fits the idea that these conditions build up with age and longer
---   records, but that needs validating with the Week 2 age adjustment and the group's actual ages.
+--   records, but that needs validating with age (age bands are part of the analysis plan).
 --   Caveat: the definition is broad. Gingivitis recurrence alone qualifies 59% of patients (Q5), and any open
 --   disorder counts as chronic, including some that aren't preventable in the AIHW sense (e.g. scoliosis,
 --   Alzheimer's disease). With nearly everyone qualifying, "at least one" separates groups poorly; mapping to
---   the AIHW categories (Week 2) or counting distinct conditions per patient should separate them better.
+--   the AIHW categories (the analysis plan) or counting distinct conditions per patient should separate them better.
 --   So what: if these conditions build up over a lifetime, prevention may need to start early.
 -- Q?: Distinct chronic and recurring conditions per patient, top 10% against the rest.
 
@@ -328,7 +329,7 @@ SELECT (SELECT COUNT(*) FROM 'patients.csv') AS n_all,
   FROM chronic_recurring_list;
 
 -- Q7. How many patients have at least one chronic or recurring condition, by gender and county?
--- Tables: patients, conditions | Technique: CTE with UNION; LEFT JOIN from patients (base) to the list;
+-- Tables: patients, conditions | Method: CTE with UNION; LEFT JOIN from patients (base) to the list;
 --   CTE for the overall rate; expected against actual counts
 -- Approach: keep every patient, flag those on the chronic or recurring list, then compare each group's rate with
 --   the overall rate, as patients (actual minus expected) as well as percentages.
@@ -341,8 +342,8 @@ SELECT (SELECT COUNT(*) FROM 'patients.csv') AS n_all,
 --   double share of frequent visitors (Q1); age or administrative visits may.
 --   Caveat: the definition is broad (see Q6), so real differences between groups may be hidden.
 -- Q?: Is Norfolk's lower rate still there after regrouping (AIHW categories, age)?
--- Q?: Does age or visit type explain Barnstable's frequent visitors? (Week 2 age; Q10 encounter class;
---   candidate "encounters per patient by county".)
+-- Q?: Does age or visit type explain Barnstable's frequent visitors? (Age bands; Q10 encounter class;
+--   see Follow-up questions.)
 
 -- By county
 WITH chronic_recurring_list AS (
@@ -398,17 +399,15 @@ LEFT JOIN chronic_recurring_list AS cr
 GROUP BY p.GENDER;
 
 -- Q8. How do patients with neither a chronic nor a recurring condition compare, by gender and county?
--- Tables: patients, conditions | Technique: correlated NOT EXISTS inside SUM(CASE ...), patients as the base table
+-- Tables: patients, conditions | Method: correlated NOT EXISTS inside SUM(CASE ...), patients as the base table
 -- Approach: keep every patient so COUNT(*) gives each group's total, and count only those the NOT EXISTS search
 --   comes back empty for (not on the chronic or recurring list).
 -- Answer: 123 patients (10.61%) have neither a chronic nor a recurring disorder. This mirrors Q7 and reconciles
 --   with it in every county (e.g. Norfolk 96 - 17 = 79). Norfolk has the highest share without (17.71%) and
 --   Barnstable among the lowest (5.80%), the same pattern as Q7 and within a few patients of expected. Gender is
---   even (62 women, 10.67%; 61 men, 10.55%). The value here is the technique and the reconciliation, not a new
---   finding.
--- Notes: a LEFT JOIN to the list with WHERE cr.PATIENT IS NULL (the anti-join from the orphan checks) gives the
---   same result; NOT EXISTS was used here to practise the correlated pattern.
--- Q?: Who are the 123? Possibly younger patients with shorter records (exposure time); test with age in Week 2.
+--   even (62 women, 10.67%; 61 men, 10.55%). Mainly a reconciliation of Q7 rather than a new finding.
+-- Notes: a LEFT JOIN + IS NULL anti-join gives the same result; NOT EXISTS reads closer to the question ("no matching row").
+-- Q?: Who are the 123? Possibly younger patients with shorter records (exposure time); test with age.
 
 -- By county
 WITH chronic_recurring_list AS (
@@ -468,9 +467,9 @@ GROUP BY p.GENDER;
 -- ===== What it costs =====
 
 -- Q9. What is the total and average cost of all encounters for patients with a chronic or recurring condition?
--- Tables: encounters, conditions | Technique: IN / NOT IN subqueries on PATIENT (counts each encounter once)
+-- Tables: encounters, conditions | Method: IN / NOT IN subqueries on PATIENT (counts each encounter once)
 -- Note: works at patient level because conditions are recorded once, at diagnosis (see Assumptions).
---   Includes visits before diagnosis; filtering those out needs date arithmetic (Week 2).
+--   Includes visits before diagnosis; the analysis plan's lookback and window handle timing.
 --   Shows both BASE_ENCOUNTER_COST and TOTAL_CLAIM_COST.
 --   NOT IN is safe here: profiling showed conditions.PATIENT is never NULL.
 -- Answer:
@@ -487,15 +486,15 @@ GROUP BY p.GENDER;
 -- Why neither costs more per encounter is open. Hypothesis: patients who need care less often
 --   may need a more expensive intervention when they do.
 --   The group is small (123 patients, 2,709 encounters) and claim cost is skewed,
---   so a few large claims could lift the mean. Check encounter class mix and medians first (Week 2).
+--   so a few large claims could lift the mean. Check encounter class mix and medians first.
 -- So what: the cost sits in how often CR patients visit, not in what each visit costs.
 --   Reducing visit frequency is the prevention lever. Fits Q6: prevention may need to start early,
 --   before visits accumulate over a lifetime.
 -- Caveats: associated, not attributed. Lifetime totals, so longer records inflate CR figures
 --   (exposure time, see Limitations). A fair comparison adjusts for age and record length
---   (cost per patient per year of record, Week 2).
+--   (cost per person-year, as in the analysis plan).
 -- Reconciles: 64,612 + 2,709 = 67,321 encounters; $172,554,822.03 + $8,417,011.13 = $180,971,833.16.
--- Q?: Rewrite as one CASE + GROUP BY (3 rows x 7 columns) instead of 21 scalar subquery columns.
+-- Refactor: one CASE + GROUP BY (3 rows x 7 columns) would replace the 21 scalar subquery columns.
 
 WITH chronic_recurring_list AS (
     SELECT PATIENT
@@ -536,21 +535,19 @@ FROM 'encounters.csv'
 WHERE PATIENT IN (SELECT PATIENT FROM chronic_recurring_list);
 
 -- Q10. Which encounters have no condition recorded, and what do they cost by encounter class?
--- Tables: encounters, conditions | Technique: LEFT JOIN + IS NULL anti-join (the LEFT JOIN changes the answer)
+-- Tables: encounters, conditions | Method: LEFT JOIN + IS NULL anti-join (the LEFT JOIN changes the answer)
 --   Shows both BASE_ENCOUNTER_COST and TOTAL_CLAIM_COST.
 -- Answer:
 -- 41,489 of 67,321 encounters (61.6%) have no condition recorded. Reconciles: 67,321 - 25,832 = 41,489.
 --   They carry $118.00M of $180.97M claim cost (65.2%) and $4.52M of $7.58M base cost (59.6%).
--- Why LEFT JOIN: encounters is the base table, so every encounter is kept. Where no condition matches,
---   c.ENCOUNTER is NULL, and WHERE c.ENCOUNTER IS NULL keeps only those rows.
---   An INNER JOIN keeps only matches, so the same query returns 0 rows. It would hide 41,489 encounters
---   and $118.00M of claim cost. Tested live: leaving out LEFT returned no rows.
+-- Why LEFT JOIN: keeps every encounter; WHERE c.ENCOUNTER IS NULL keeps those with no match.
+--   An INNER JOIN returns 0 rows here, hiding 41,489 encounters and $118.00M of claim cost.
 -- Volume: ambulatory dominates (30,779 encounters, $81.60M claim). The top row is "Encounter for problem"
 --   (16,128), then check-ups (4,720), prenatal visits (2,476) and other routine or follow-up visits.
 -- Cost per encounter: inpatient ($29,444.02), SNF ($16,456.58) and hospice ($10,664.83) cost most.
---   Hypothesis: longer facility stays drive this. Untested; duration by class is a Week 2 query.
+--   Hypothesis: longer facility stays drive this. Untested; see the duration Q? below.
 -- Base cost per encounter barely moves by class ($100.14 to $142.58). Claim ranges from $614.65 to $29,444.02.
---   Base cost can't see this difference, so total claim cost is the better measure for Week 2.
+--   Base cost can't see this difference, so total claim cost is the better measure (used in the analysis plan).
 -- With vs without a condition (subtraction from Q9 totals):
 --   with: $62,973,887.64 over 25,832 encounters = $2,437.82 per encounter.
 --   without: $117,997,945.52 over 41,489 encounters = $2,844.08 per encounter (about 17% higher).
@@ -586,39 +583,11 @@ WHERE c.ENCOUNTER IS NULL
 GROUP BY e.ENCOUNTERCLASS
 ORDER BY class_claim_per_enc DESC;
 
--- ===== Parked: Week 2 (dates, CASE, CTEs) =====
--- Re-rank frequent visitors by encounters per year of record (birth to DEATHDATE or 2026-11-08), then revisit
--- their share of total encounter cost and compare with the lifetime ranking.
--- Frequent visitors' cost against all patients, side by side
--- Patients with chronic or recurring conditions: encounters per year and cost, against all patients
--- Compare encounters with and without a chronic or recurring condition side by side (count, total and average cost)
--- Demographics by age for frequent visitors and for patients with chronic or recurring conditions
--- How do conditions change with patient age?
--- How do observations change with patient age?
--- Do encounter START dates cluster by month?
--- Average encounter duration by gender, county and age
--- Average encounter duration by associated condition
--- Is encounter duration associated with cost or encounter class?
--- Do long encounters cluster by condition?
--- Observations per encounter by encounter duration
--- Typical income, expenses and coverage by area (LAT and LON)
--- Map disorders to AIHW preventable categories with CASE (document each judgement call)
--- Hypothesis: encounter duration has a narrow range within each ENCOUNTERCLASS and CODE pair,
--- and BASE_ENCOUNTER_COST rises with average duration across pairs.
-
--- ===== Parked: Week 3 (window functions) =====
--- What is each frequent visitor's main reason for visiting?
--- Do patients whose encounters record no condition go on to develop conditions later?
-
--- ===== Parked: candidates =====
--- Which encounter classes make up frequent visitors' visits, compared with all encounters?
--- Encounters and total cost by class (explored 17 Nov: ambulatory, wellness and outpatient hold ~88% of base
---   cost; see dq_checks.sql)
--- Encounters per patient by county (a rate, like the NHS appointments-per-patient analysis)
--- Which types of condition are most common, by SNOMED semantic tag?
--- How many patients have both a chronic and a recurring condition?
--- Which observations are recorded alongside which conditions?
--- Observations per encounter by associated condition
--- Encounter cost by number of observations
--- Do conditions or observations vary by COUNTY?
--- Can REASONCODE attribute encounter cost to a condition? (Filled for ~65% of encounters, 18 Nov.)
+-- ===== Follow-up questions =====
+-- Which encounter classes make up frequent visitors' visits, compared with all encounters? (Q2)
+-- Encounters per patient by county (Q7, Barnstable)
+-- How many patients have both a chronic and a recurring condition? (Q6)
+-- Can REASONCODE attribute encounter cost to a condition? (Q10; filled for ~65% of encounters)
+-- Do patients whose encounters record no condition go on to develop conditions later? (Q10)
+-- Superseded by ANALYSIS_PLAN.md: re-ranking by encounters per year of record; the AIHW mapping
+--   (done in 02_analysis.sql, Q1a).
